@@ -39,6 +39,15 @@ test("post шлёт JSON и X-CSRF-Token, cookie той же страницы", 
   assert.equal(init.referrerPolicy, "same-origin");
 });
 
+test("hh-integration S1: put и delete идут с CSRF; 204 без тела — null", async () => {
+  const { client, calls } = setup({ replies: [json(200, { hh_vacancy_id: "9101" }), new Response(null, { status: 204 })] });
+  assert.deepEqual(await client.put("/api/vacancy/3/hh-link", { hh_vacancy_id: "9101" }), { hh_vacancy_id: "9101" });
+  assert.equal(await client.delete("/api/vacancy/3/hh-link"), null);
+  assert.equal(calls[1].init.method, "DELETE");
+  assert.equal(calls[1].init.headers["X-CSRF-Token"], "tok1");
+  assert.equal(calls[1].url, "/api/vacancy/3/hh-link");
+});
+
 test("get собирает query без пустых значений и не шлёт тело", async () => {
   const { client, calls } = setup({ replies: [json(200, { items: [] })] });
   await client.get("/api/base", { query: { q: "схемотехник Altium", city: "", dept: null, page: 2 } });

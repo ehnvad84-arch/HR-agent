@@ -282,6 +282,8 @@ a.mini,button.mini{display:block}
 .mini .open:hover b{text-decoration:underline}
 .mini .namewrap{gap:8px}
 .mini span{display:block}
+.mini .chip{display:inline-block}   /* .mini span растянул бы чип на всю карточку (hh-integration S2) */
+.mini .chips{margin-top:6px}
 .mini[draggable="true"]{cursor:grab}
 button.b.sm{font-size:12.5px;padding:4px 12px;margin-top:8px}
 .stage h2.nm{margin:0}
@@ -406,6 +408,9 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45);backdrop-filter:blur(3px)}
 .choice input{margin-top:4px;accent-color:var(--blue-ink)}
 .choice .t2{display:block;margin-top:2px}
 .choice:has(input:checked){background:var(--blue-tint)}
+.choice.off{opacity:.7;cursor:not-allowed}
+.hhlist{max-height:min(46vh,420px);overflow:auto;padding:4px;margin:4px -4px 0}   /* кнопки окна «Вакансия на hh» всегда на виду */
+.hhline .chip{display:inline-block;vertical-align:baseline}
 .choice:has(:focus-visible){outline:2px solid var(--blue-ink);outline-offset:2px}
 .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:var(--card);
   color:var(--ink);padding:12px 18px;border-radius:14px;box-shadow:0 10px 30px rgba(0,0,0,.3);

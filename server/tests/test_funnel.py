@@ -119,6 +119,27 @@ def test_s24_board_columns_by_slot_with_last_mark(conn, api, clock):
     assert c.get("/api/vacancy/999999/funnel").status_code == 404
 
 
+def test_s2_board_gives_origin_of_pair(conn, api, clock):
+    """hh-integration S2: карточка доски знает, откуда пара — «отклик hh», «добавлен с hh» или обычная (origin None);
+    у выбывших тоже."""
+    prof = profile(conn)
+    c, h, uid = api("recruiter")
+    vid = new_vacancy(conn, prof, uid)
+    other = new_vacancy(conn, prof, uid)
+    ids = {}
+    origins = [("reply", "hh_response"), ("bookmark", "hh_bookmark"), ("plain", None), ("gone", "hh_response")]
+    for name, origin in origins:
+        ids[name] = db.val(conn, """INSERT INTO candidate (fio, retention_until)
+                                    VALUES ('Вымышленный В. В.', current_date + 100) RETURNING id""")
+        stages.enter(conn, ids[name], vid, uid, clock.now(), origin=origin)
+    stages.enter(conn, ids["plain"], other, uid, clock.now(), origin="hh_bookmark")   # другая вакансия: не мешает
+    stages.mark(conn, ids["gone"], vid, 1, "refused", uid, clock.now(), reason="conditions")
+    f = c.get(f"/api/vacancy/{vid}/funnel").json()
+    origin = {p["candidate_id"]: p["origin"] for s in f["stages"] for p in s["people"]}
+    assert origin == {ids["reply"]: "hh_response", ids["bookmark"]: "hh_bookmark", ids["plain"]: None}
+    assert [(p["candidate_id"], p["origin"]) for p in f["left"]] == [(ids["gone"], "hh_response")]
+
+
 def test_s16_board_lists_left_people_with_last_mark(conn, api, clock):
     """S16: отказ и «вышел» уводят человека с доски — он в блоке «Выбыли» с последней отметкой, её можно отменить."""
     prof = profile(conn)

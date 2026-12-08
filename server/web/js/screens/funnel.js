@@ -13,6 +13,8 @@ import {
 import { hintText, periodText } from "./funnel-report-model.js";
 import { render as renderHome } from "./funnel-home.js";
 import { render as renderOverview } from "./funnel-overview.js";
+import { hhLine, hhLinkSheet } from "./hh-link.js";
+import { originChip } from "./hh-model.js";
 import { renderPage as renderManagerPage } from "./manager-vacancies.js";
 import { markToast, closePrompt, otherMin } from "./outcome-model.js";
 import { outcomeSheet, undoSheet } from "./outcome-sheet.js";
@@ -22,6 +24,12 @@ import { closeVacancy, togglePause } from "./vacancy-actions.js";
 import { closedText, openText, pauseLabel, stageChips } from "./vacancies-model.js";
 
 const PANEL_ID = "vacancy-panel";
+
+/** Пометка «отклик hh» / «добавлен с hh» на карточке человека (hh-integration S2); у обычной пары её нет. */
+function originMark(origin) {
+  const mark = originChip(origin);
+  return mark ? h("div.chips.origin", chip(mark.text, mark.tone)) : null;
+}
 
 // ------------------------------------------------------------------ другая вакансия
 
@@ -145,6 +153,17 @@ export function render(box, ctx) {
     }
   };
 
+  /** Окно «Вакансия на hh» (S1): после связи, смены или отвязки — свежие данные (toast окно уже показало). */
+  const linkIt = async (funnel, link) => {
+    status.clear();
+    notice = null;
+    const result = await hhLinkSheet({ api, signal, vacancy: funnel.vacancy, link });
+    if (!result.changed) return;
+    await refresh();
+    const again = box.querySelector(".hhline button");   // заголовок перерисован: фокус — на кнопку у строки hh
+    if (again) again.focus();
+  };
+
   const closeIt = async (funnel) => {
     status.clear();
     const result = await closeVacancy({ api, signal, vacancy: funnel.vacancy });
@@ -183,6 +202,7 @@ export function render(box, ctx) {
       h("div.namewrap", face(person, { small: true }), h("b", personName(person))),
       h("span", dayText(person.days))),
     last ? h("span.lastmark", lastMarkText(last)) : null,
+    originMark(person.origin),
     canMove || undo ? h("div.btns.tight",
       canMove ? h("button.b.sm", { type: "button", onClick: () => openOutcome(funnel, person, stage.slot) }, "Итог этапа") : null,
       undo ? h("button.b.sm", { type: "button", "aria-label": `Отменить последнюю отметку: ${personName(person)}`,
@@ -224,6 +244,7 @@ export function render(box, ctx) {
           h("a.open", { href: personHref(p.person_id), title: "Открыть досье" },
             h("div.namewrap", face(p, { small: true }), h("b", personName(p))),
             h("span", typeof p.days === "number" ? `сигнал ${p.days === 0 ? "сегодня" : `${p.days} дн. назад`}` : "")),
+          originMark(p.origin),
           canMove ? take : null);
       })));
   }
@@ -238,6 +259,7 @@ export function render(box, ctx) {
           h("div.namewrap", face(row.person, { small: true }), h("b", personName(row.person))),
           h("span", row.text)),
         row.person.last_mark ? h("span.lastmark", lastMarkText(row.person.last_mark)) : null,
+        originMark(row.person.origin),
         row.undo ? h("div.btns.tight", h("button.b.sm", { type: "button", "aria-label": `Отменить последнюю отметку: ${personName(row.person)}`,
           onClick: () => openUndo(funnel, row.person) }, "Отменить последнюю отметку")) : null))));
   }
@@ -349,7 +371,9 @@ export function render(box, ctx) {
     }));
 
     const header = h("div.card", { style: "margin-bottom:4px" }, h("div.row",
-      h("div.grow", h("h2.t1", vacancy.title), h("div.t2", text), chips.length ? h("div.chips", chips) : null),
+      h("div.grow", h("h2.t1", vacancy.title), h("div.t2", text),
+        hhLine({ vacancy, link: item ? item.hh_link : null, canEdit, closed: isClosedVacancy(vacancy), onOpen: () => linkIt(funnel, item ? item.hh_link : null) }),
+        chips.length ? h("div.chips", chips) : null),
       h("div.btns", { style: "margin:0" },
         h("button.b.tint", { type: "button", onClick: () => ctx.go("base", {}, { vacancy: vacancy.id }) }, "Показать подходящих"),
         h("button.b", { type: "button", onClick: () => chooseVacancy({ open: lists.open, current: vacancy.id,

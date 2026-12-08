@@ -6,6 +6,7 @@ import { h, mount, uid } from "../dom.js";
 import { isCabinet } from "../nav-model.js";
 import { chip } from "../people.js";
 import { emptyCard, errorLine, field, mountAsync, sheet, toast } from "../ui.js";
+import { hhLine, hhLinkSheet } from "./hh-link.js";
 import { renderList as renderManagerList } from "./manager-vacancies.js";
 import {
   REOPEN_TOAST, buildVacancy, closedText, isStarving, openText, MANAGER_HINT, profileChoices, staffChoices, stageChips,
@@ -132,10 +133,17 @@ function openCard(v, env) {
     env.notes.set(v.id, onHold ? "Пауза снята: дни паузы в срок ведения не входят" : "Вакансия на паузе: дни паузы в срок ведения не входят");
     await env.refresh();
   });
+  const link = async () => {
+    const result = await hhLinkSheet({ api: env.api, signal: env.signal, vacancy: v, link: v.hh_link });
+    if (!result.changed) return;
+    env.notes.set(v.id, result.text);
+    await env.refresh();
+  };
   const chips = [isStarving(v) ? chip("дольше нормы", "o") : null, onHold ? chip("на паузе") : null,
     ...stageChips(v).map((c) => chip(c.text, c.tone))].filter(Boolean);
   const people = [v.recruiter ? `Ответственный HR: ${v.recruiter}` : null, v.hiring_manager ? `Заказчик: ${v.hiring_manager}` : null].filter(Boolean).join(" · ");
   const card = actionCard(({ btns, status }) => [h("div.t1", vacancyTitle(v)), h("div.t2", openText(v)), people ? h("div.t2", people) : null,
+    hhLine({ vacancy: v, link: v.hh_link, canEdit: env.canEdit, onOpen: link }),
     chips.length ? h("div.chips", chips) : null, btns, status], [
     h("button.b.fill", { type: "button", onClick: go("base", {}, { vacancy: v.id }) }, "Показать подходящих"),
     h("button.b.tint", { type: "button", onClick: go("funnel", { id: v.id }) }, "Воронка"),

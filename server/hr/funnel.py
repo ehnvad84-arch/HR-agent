@@ -102,8 +102,10 @@ def funnel(conn: psycopg.Connection, vacancy_id: int, now: datetime) -> dict:
     row_title = {r["code"]: r["title"] for r in rows(conn, "SELECT code, title FROM ops.funnel_row")}
     titles = {i["slot"]: i["label"] or i["title"] for i in items}
     people = rows(conn, """
-        SELECT cs.candidate_id, c.person_id, c.status::text AS status, cs.slot, cs.entered_at AS since, cs.carried
+        SELECT cs.candidate_id, c.person_id, c.status::text AS status, cs.slot, cs.entered_at AS since, cs.carried,
+               cv.origin
         FROM ops.candidate_stage cs JOIN candidate c ON c.id = cs.candidate_id
+        LEFT JOIN ops.candidate_vacancy cv ON cv.candidate_id = cs.candidate_id AND cv.vacancy_id = cs.vacancy_id
         WHERE cs.vacancy_id = %s AND cs.outcome IS NULL AND cs.cancelled_at IS NULL
         ORDER BY cs.entered_at, cs.id""", (vacancy_id,))
     last = {m.pop("candidate_id"): m for m in rows(conn, """
@@ -115,8 +117,10 @@ def funnel(conn: psycopg.Connection, vacancy_id: int, now: datetime) -> dict:
         ORDER BY cs.candidate_id, cs.decided_at DESC, cs.id DESC""", (vacancy_id,))}
     # S16: выбывшие — пары без открытого этапа (отказ, «вышел»); их последнюю отметку тоже можно отменить
     open_ids = {p["candidate_id"] for p in people}
-    left = rows(conn, "SELECT id AS candidate_id, person_id, status::text AS status FROM candidate WHERE id = ANY(%s)",
-                ([cid for cid in last if cid not in open_ids],))
+    left = rows(conn, """SELECT c.id AS candidate_id, c.person_id, c.status::text AS status, cv.origin
+                        FROM candidate c
+                        LEFT JOIN ops.candidate_vacancy cv ON cv.candidate_id = c.id AND cv.vacancy_id = %s
+                        WHERE c.id = ANY(%s)""", (vacancy_id, [cid for cid in last if cid not in open_ids]))
     for p in left:
         p["last_mark"] = last[p["candidate_id"]]
         p["stage"] = titles.get(p["last_mark"]["slot"]) or p["last_mark"]["stage"]

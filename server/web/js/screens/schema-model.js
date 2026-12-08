@@ -3,7 +3,7 @@
 import { capitalize, numText, plural, timeLabel, whenLabel } from "../format.js";
 
 /** Задачи в порядке пути данных: сбор → оценка → сигналы → обучение → почта → пересчёт. */
-export const JOBS = [["collect_hh", "Сбор с hh"], ["import_files", "Выгрузки из кабинетов"], ["mark_gone", "Проверка пропавших"],
+export const JOBS = [["collect_hh", "Сбор с hh"], ["collect_hh_responses", "Отклики hh"], ["import_files", "Выгрузки из кабинетов"], ["mark_gone", "Проверка пропавших"],
   ["score", "Оценка и разборы"], ["alerts", "Сигналы"], ["collect_social", "Следы в сети"], ["photos", "Фото"],
   ["digest", "Недельная сводка"], ["apply_digest", "Применение решений"], ["digest_mail", "Утренний дайджест"],
   ["weekly_report", "Недельный отчёт"], ["rescore_profile", "Пересчёт по профилю"], ["reembed_night", "Пересчёт векторов"]];
@@ -54,9 +54,18 @@ const JOB_LABELS = {
 };
 const EXTRA_LABELS = { vectors: "векторов", vector_errors: "ошибок векторов" };
 
+/** «Отклики hh» (hh-integration S4): вакансий, новых откликов, повторных, полных резюме, пропущенных вакансий. */
+function responseFacts(s) {
+  const extra = s.extra && typeof s.extra === "object" ? s.extra : {};
+  const parts = [["вакансий", extra.vacancies], ["новых откликов", s.new], ["повторных", extra.repeated], ["полных резюме", extra.full],
+    ["вакансий пропущено", s.skipped]];
+  return parts.filter(([, n]) => Number(n) > 0).map(([label, n]) => `${label} ${numText(Number(n))}`);
+}
+
 /** Ненулевые цифры прогона словами: ["просмотрено 100", "новых 99", …]. */
 export function statFacts(job, stats) {
   const s = stats && typeof stats === "object" ? stats : {};
+  if (job === "collect_hh_responses") return responseFacts(s);
   const labels = { ...STAT_LABELS, ...(JOB_LABELS[job] || {}) };
   const facts = STAT_ORDER.filter((key) => Number(s[key]) > 0).map((key) => `${labels[key]} ${numText(Number(s[key]))}`);
   const extra = s.extra && typeof s.extra === "object" ? s.extra : {};
@@ -91,8 +100,11 @@ export function runInfo(row, now = new Date()) {
   if (status === "stale") error = `Запуск начат ${durationText(row.started_at, now)} назад и не закончен — возможно, процесс прервали`;
   const duration = status === "running" ? `идёт ${durationText(row.started_at, now)}`.trim()
     : status === "stale" ? "" : durationText(row.started_at, row.finished_at);
+  // отклики hh при отказе hh не «ломаются», а пропускают такт: остальное работает (hh-integration S4)
+  const skipped = row.job === "collect_hh_responses" && status === "error";
   return {
-    job: row.job, title: jobTitle(row.job), never: false, status, statusText: STATUS[status].text, tone: STATUS[status].tone,
+    job: row.job, title: jobTitle(row.job), never: false, status, statusText: skipped ? "пропущен" : STATUS[status].text,
+    tone: skipped ? "o" : STATUS[status].tone,
     when: whenLabel(row.started_at, now), duration, facts, note, error,
     empty: status === "running" ? "Идёт сейчас, экран обновляется сам" : status === "ok" && !facts.length && !note ? "без изменений" : "",
   };
@@ -167,6 +179,12 @@ export function schemaNotices(data) {
   if (hh && isNum(hh.used) && isNum(hh.limit) && hh.limit > 0 && hh.used >= hh.limit) {
     out.push({ key: "hh_full_cap",
       text: `Предел полных резюме hh на сегодня исчерпан: ${numText(hh.used)} из ${numText(hh.limit)}. Остальные подходящие — в завтрашнем сборе.` });
+  }
+  // S4: последний опрос откликов не удался — причина из журнала задачи; идущий сейчас опрос ничего не говорит
+  const responses = ((data && data.jobs) || []).find((row) => row.job === "collect_hh_responses");
+  if (responses && responses.ok === false && responses.finished_at) {
+    const reason = String(responses.error || "").trim().replace(/[.\s]+$/, "");
+    out.push({ key: "hh_responses_down", text: `Отклики с hh не собираются${reason ? `: ${reason}` : ""}. Остальное работает.` });
   }
   return out;
 }
