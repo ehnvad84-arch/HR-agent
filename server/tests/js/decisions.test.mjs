@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  DEFAULT_MIN, appendReason, canSave, countChars, counterText, minFromError, pickVacancies, profileOptions, resultText,
+  DEFAULT_MIN, appendReason, canSave, commentLabel, countChars, counterText, minFromError, pickVacancies, profileOptions, resultText,
   takenText,
 } from "../../web/js/decisions-model.js";
 
@@ -14,17 +14,33 @@ test("S13: считаем знаки без пробелов по краям, п
   assert.equal(countChars("😀😀"), 2);   // сервер считает символы Python, а не UTF-16
 });
 
-test("S13: «Сохранить» доступна с 200 знаков", () => {
-  assert.equal(DEFAULT_MIN, 200);
+test("S8: без своего порога «Сохранить» доступна с первого знака, пробелы по краям не считаются", () => {
+  assert.equal(DEFAULT_MIN, 1);
+  assert.equal(canSave("", DEFAULT_MIN), false);
+  assert.equal(canSave("   ", DEFAULT_MIN), false);
+  assert.equal(canSave(".", DEFAULT_MIN), true);
+});
+
+test("S13: порог, поднятый настройкой, держит «Сохранить» до своего числа знаков", () => {
   assert.equal(canSave("а".repeat(199), 200), false);
   assert.equal(canSave("а".repeat(200), 200), true);
   assert.equal(canSave(`  ${"а".repeat(199)}  `, 200), false);   // пробелы по краям не считаются
   assert.equal(canSave("а".repeat(40), 40), true);
 });
 
-test("счётчик: «N из 200 символов»", () => {
+test("счётчик с порогом: «N из 200 символов»", () => {
   assert.equal(counterText("абв", 200), "3 из 200 символов");
   assert.equal(counterText("", 200), "0 из 200 символов");
+});
+
+test("S8: счётчик без минимума — «N знаков», без «из 1»; подпись поля — «обязательно»", () => {
+  assert.equal(counterText("", 1), "0 знаков");
+  assert.equal(counterText(".", 1), "1 знак");
+  assert.equal(counterText("  абв ", 1), "3 знака");
+  assert.equal(counterText("абвгд", 0), "5 знаков");
+  assert.equal(commentLabel(1), "Комментарий (обязательно)");
+  assert.equal(commentLabel(0), "Комментарий (обязательно)");
+  assert.equal(commentLabel(200), "Комментарий");   // порог виден в счётчике
 });
 
 test("порог из ответа сервера: «Комментарий не короче 150 знаков»", () => {
@@ -77,6 +93,8 @@ test("итог «В работу»: воронка вакансии или ре�
 test("итог решения и подпись кнопки по тексту прототипа", () => {
   assert.equal(resultText("reject", 230), "Помечен «категорически нет», комментарий на 230 символов записан и отправлен агенту");
   assert.equal(resultText("postpone", 205), "Отложен на три месяца, комментарий на 205 символов записан и отправлен агенту");
+  assert.equal(resultText("postpone", 1), "Отложен на три месяца, комментарий на 1 символ записан и отправлен агенту");   // S8: хватает одного знака
+  assert.equal(resultText("reject", 3), "Помечен «категорически нет», комментарий на 3 символа записан и отправлен агенту");
 });
 
 test("профили для выбора: по убыванию балла; для «категорически нет» добавляется «по всем профилям»", () => {

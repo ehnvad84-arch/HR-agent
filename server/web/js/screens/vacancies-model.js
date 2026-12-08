@@ -5,13 +5,43 @@ import { absoluteDay, plural } from "../format.js";
 export const CLOSE_REASONS = ["человек вышел на работу", "потребность закрыта внутренним переводом", "заявка отозвана заказчиком",
   "ставка заморожена бюджетом", "требования изменились, нужен другой профиль"];
 export const CLOSE_HINT = "Опишите, чем закрыта потребность и что стоит учесть в следующий раз по этой должности. "
-  + "Важно: закрытие вакансии не останавливает подбор — профиль должности остаётся активным, наблюдение по должности продолжится, "
-  + "агент продолжает копить подходящих в базу знаний на будущее.";
+  + "Ниже ответьте, продолжать ли поиск людей по должности: от ответа зависит, будет ли агент копить подходящих в базу знаний на будущее.";
 const CONTINUES = "профиль активен, наблюдение не остановлено.";
 
-export const closeResult = (length) => `Вакансия закрыта, комментарий на ${length} знаков записан. Подбор по должности продолжается: ${CONTINUES}`;
+// S9: вопрос «Продолжать поиск людей по должности?» — без умолчания; у последней открытой вакансии должности он обязателен
+export const sourcingLegend = (title) => `Продолжать поиск людей по должности «${title}»?`;
+export const SOURCING_YES = "Да — люди копятся для следующей вакансии";
+export const SOURCING_NO = "Нет — не собирать и не показывать, пока по должности нет открытой вакансии";
+export const sourcingContinues = (other) => `По должности открыта «${other.title}» — поиск продолжится`;
+
+/**
+ * Другая открытая (или на паузе) вакансия той же должности — тогда вопрос не задаётся, поиск и так идёт. Должность — по role_code
+ * (GET /api/vacancies); без кода не гадаем: null, вопрос задаётся, а решает сервер.
+ */
+export function otherOpen(vacancy, open) {
+  if (!vacancy || !vacancy.role_code) return null;
+  return (open || []).find((v) => v.id !== vacancy.id && v.role_code === vacancy.role_code && (v.state === "open" || v.state === "on_hold")) || null;
+}
+
+/** Тело POST /api/vacancy/{id}/close: ответ на вопрос уходит, только если он был задан (true/false). */
+export function closePayload(text, keep) {
+  const payload = { comment: String(text ?? "").trim() };
+  if (keep === true || keep === false) payload.keep_sourcing = keep;
+  return payload;
+}
+
+export function closeResult(length, keep = true) {
+  const head = `Вакансия закрыта, комментарий на ${length} ${plural(length, "знак", "знака", "знаков")} записан.`;
+  return keep === false
+    ? `${head} Поиск людей по должности остановлен: он включится с новой вакансией по должности.`
+    : `${head} Подбор по должности продолжается: ${CONTINUES}`;
+}
 export const CLOSE_TOAST = "Вакансия закрыта, подбор по позиции продолжается";
+export const CLOSE_STOP_TOAST = "Вакансия закрыта, поиск людей по должности остановлен";
 export const REOPEN_TOAST = "Вакансия открыта заново, наблюдение уже велось";
+const RESUMED = "Поиск людей по должности снова включён";
+export const createdToast = (resumed) => (resumed ? `Вакансия заведена. ${RESUMED}` : "Вакансия заведена");
+export const reopenToast = (resumed) => (resumed ? `Вакансия открыта заново. ${RESUMED}` : REOPEN_TOAST);
 
 const ORIGINS = { recruiter: "завёл рекрутер", request_1c: "заявка из 1С", hh_publication: "публикация на hh" };
 export const originText = (origin) => ORIGINS[origin] || String(origin ?? "");
@@ -43,11 +73,15 @@ export function openText(v, now = new Date()) {
   return parts.join(" · ");
 }
 
+/** Поиск по должности остановлен именно при закрытии этой вакансии (ответ «нет»), и новой вакансии с тех пор нет. */
+export const sourcingStopped = (v) => Boolean(v) && v.keep_sourcing === false && v.sourcing_paused === true;
+
 export function closedText(v, now = new Date()) {
   const closed = dateOnly(v.closed_at);
   const days = daysBetween(v.opened_at, v.closed_at);
   const head = closed ? `Закрыта ${absoluteDay(closed, now)}${days === null ? "" : `, была открыта ${days} ${plural(days, "день", "дня", "дней")}`}` : "Закрыта";
-  return `${head}. Подбор по позиции продолжается: ${CONTINUES}`;
+  return sourcingStopped(v) ? `${head}. Поиск людей по должности остановлен: он включится с новой вакансией по должности.`
+    : `${head}. Подбор по позиции продолжается: ${CONTINUES}`;
 }
 
 /** Утверждённые профили для «Новой вакансии»: по подразделению и названию. */

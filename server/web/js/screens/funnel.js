@@ -6,7 +6,7 @@ import { funnelTable } from "../funnel-table.js";
 import { isCabinet } from "../nav-model.js";
 import { chip, face, personHref, personName } from "../people.js";
 import { hashFor } from "../router.js";
-import { emptyCard, errorLine, mountAsync, sheet, toast } from "../ui.js";
+import { announce, emptyCard, errorLine, mountAsync, sheet, toast } from "../ui.js";
 import {
   VIEWS, canDropOn, canUndo, dayText, funnelTotals, isClosedVacancy, lastMarkText, leftBlock, stageSummary, undoToast, viewOf,
 } from "./funnel-model.js";
@@ -16,12 +16,16 @@ import { render as renderOverview } from "./funnel-overview.js";
 import { hhLine, hhLinkSheet } from "./hh-link.js";
 import { originChip } from "./hh-model.js";
 import { renderPage as renderManagerPage } from "./manager-vacancies.js";
+import {
+  barText, cappedNote, droppedNote, emptySelection, marksNotice, pickAll, pickState, pickedIn, pruneSelection, selectAllLabel, selectLabel,
+  togglePick,
+} from "./marks-model.js";
 import { markToast, closePrompt, otherMin } from "./outcome-model.js";
 import { outcomeSheet, undoSheet } from "./outcome-sheet.js";
 import { pendingBadge } from "./stage-approvals-model.js";
 import { stagesTab } from "./stages-view.js";
 import { closeVacancy, togglePause } from "./vacancy-actions.js";
-import { closedText, openText, pauseLabel, stageChips } from "./vacancies-model.js";
+import { closedText, openText, pauseLabel, sourcingStopped, stageChips } from "./vacancies-model.js";
 
 const PANEL_ID = "vacancy-panel";
 
@@ -63,7 +67,8 @@ export function render(box, ctx) {
   let view = viewOf(ctx.query);
   let lists = { open: [], closed: [] };
   let dragged = null;
-  let notice = null;   // {text, undo: person|null, close: bool}: итог последнего действия на доске
+  let notice = null;   // {text, undo: person|null, close: bool, failures: [строки]}: итог последнего действия на доске
+  let selection = emptySelection();   // выбранные флажками на одном этапе: общий итог (hh-integration S3)
   let reasonsPromise = null;
   const carry = { items: null };   // отозванный набор: рекрутер может поправить его и предложить снова (S3)
   const status = errorLine();
@@ -138,6 +143,67 @@ export function render(box, ctx) {
     await refresh();
   };
 
+  /** Общий итог выбранным на этапе (S3): одно окно, один запрос; сохранённые и нет — в итоге над доской. */
+  const openBulk = async (funnel, stage) => {
+    const picked = pickedIn(selection, stage.slot).map((id) => stage.people.find((p) => p.candidate_id === id)).filter(Boolean);
+    if (!picked.length) return;
+    status.clear();
+    notice = null;
+    let lib;
+    try {
+      lib = await reasons();
+    } catch (error) {
+      if (error && error.name === "AbortError") return;
+      status.show(error);
+      return;
+    }
+    const result = await outcomeSheet({ api, signal, vacancyId: funnel.vacancy.id, people: picked, slot: stage.slot, stages: funnel.stages,
+      reasons: lib.list, min: lib.min, closed: isClosedVacancy(funnel.vacancy) });
+    if (!result.saved) return;
+    const summary = marksNotice(result.reply, new Map(picked.map((p) => [p.candidate_id, personName(p)])));
+    selection = emptySelection();
+    toast(summary.text);
+    notice = { text: summary.text, undo: null, failures: summary.failures, close: result.offerClose && canEdit ? funnel.vacancy.headcount : 0 };
+    await refresh();
+    const top = box.querySelector(".note");   // доска перерисована, страница стоит на старом месте: итог — в поле зрения
+    if (top) top.scrollIntoView({ block: "nearest" });
+  };
+
+  /** Выбор людей на доске: обновляет флажки, «Выбрать всех» и полосы всех этапов, сообщает о снятом выборе другого этапа. */
+  const syncPicks = (funnel) => {
+    box.querySelectorAll(".stage").forEach((el) => applyPicks(el));
+  };
+  const applyPicks = (el) => {
+    const slot = Number(el.dataset.slot);
+    const ids = pickedIn(selection, slot);
+    const boxes = [...el.querySelectorAll("input.pick")];
+    boxes.forEach((input) => {
+      const on = ids.includes(Number(input.dataset.id));
+      input.checked = on;
+      input.closest(".mini").classList.toggle("picked", on);
+    });
+    const all = el.querySelector("input.pickall");
+    if (all) {
+      const state = pickState(selection, slot, boxes.length);
+      all.checked = state === "all";
+      all.indeterminate = state === "some";
+    }
+    const bar = el.querySelector(".selbar");
+    if (bar) {
+      bar.hidden = ids.length === 0;
+      bar.querySelector(".seltext").textContent = barText(ids.length);
+    }
+  };
+  const afterPick = (funnel, change) => {
+    selection = change.selection;
+    syncPicks(funnel);
+    if (change.droppedSlot !== null) {
+      const dropped = funnel.stages.find((st) => st.slot === change.droppedSlot);
+      announce(droppedNote(dropped ? dropped.title : ""));
+    }
+    if (change.capped) { toast(cappedNote); announce(cappedNote); }
+  };
+
   const takePick = async (funnel, pick, button) => {
     status.clear();
     notice = null;
@@ -166,7 +232,7 @@ export function render(box, ctx) {
 
   const closeIt = async (funnel) => {
     status.clear();
-    const result = await closeVacancy({ api, signal, vacancy: funnel.vacancy });
+    const result = await closeVacancy({ api, signal, vacancy: funnel.vacancy, open: lists.open });
     if (!result.saved) return;
     notice = { text: result.text, undo: null, close: 0 };
     await refresh();
@@ -198,9 +264,12 @@ export function render(box, ctx) {
       },
       onDragend: () => { dragged = null; box.querySelectorAll(".droptarget").forEach((el) => el.classList.remove("droptarget")); },
     },
-    h("a.open", { href: personHref(person.person_id), title: "Открыть досье", "data-tip": "Открыть досье" },
-      h("div.namewrap", face(person, { small: true }), h("b", personName(person))),
-      h("span", dayText(person.days))),
+    h("div.pickrow",
+      canMove && !closed ? h("input.pick", { type: "checkbox", "aria-label": selectLabel(personName(person)), dataset: { id: person.candidate_id },
+        onChange: (event) => afterPick(funnel, togglePick(selection, stage.slot, person.candidate_id, event.target.checked)) }) : null,
+      h("a.open", { href: personHref(person.person_id), title: "Открыть досье", "data-tip": "Открыть досье" },
+        h("div.namewrap", face(person, { small: true }), h("b", personName(person))),
+        h("span", dayText(person.days)))),
     last ? h("span.lastmark", lastMarkText(last)) : null,
     originMark(person.origin),
     canMove || undo ? h("div.btns.tight",
@@ -212,6 +281,7 @@ export function render(box, ctx) {
   function stageEl(funnel, stage, total) {
     const summary = stageSummary(stage, total);
     const headingId = uid("stage");
+    const pickable = canMove && !isClosedVacancy(funnel.vacancy) && stage.people.length > 0;   // на закрытой вакансии «прошёл» нет, флажков тоже
     const el = h("section.stage", { class: summary.empty ? "empty" : null, "aria-labelledby": headingId, dataset: { slot: stage.slot },
       onDragover: (event) => {
         if (!dragged || !canDropOn(funnel.stages, dragged.from, stage.slot)) return;   // только на следующий этап
@@ -228,7 +298,18 @@ export function render(box, ctx) {
       } },
     h("div.top", h("h2.nm", { id: headingId }, stage.title), h("span.cnt", summary.countText),
       h("span.meter", { "aria-hidden": "true" }, h("i", { style: `width:${summary.pct}%` })), h("span.days", summary.avgText)),
-    stage.people.length ? h("div.cards", stage.people.map((p) => personCard(funnel, p, stage))) : null);
+    pickable ? h("label.pickallrow", h("input.pickall", { type: "checkbox",
+      onChange: (event) => afterPick(funnel, pickAll(selection, stage.slot, stage.people.map((p) => p.candidate_id), event.target.checked)) }),
+    selectAllLabel(stage.people.length)) : null,
+    stage.people.length ? h("div.cards", stage.people.map((p) => personCard(funnel, p, stage))) : null,
+    pickable ? h("div.selbar", { role: "status", hidden: true }, h("span.seltext"),
+      h("button.b.sm.fill", { type: "button", onClick: () => openBulk(funnel, stage) }, "Итог для выбранных"),
+      h("button.b.sm", { type: "button", onClick: () => {
+        selection = emptySelection();
+        syncPicks(funnel);
+        el.querySelector("input.pickall").focus();
+      } }, "Снять выбор")) : null);
+    applyPicks(el);
     return el;
   }
 
@@ -274,10 +355,18 @@ export function render(box, ctx) {
         close ? h("button.b.sm.fill", { type: "button", onClick: () => closeIt(funnel) }, "Закрыть вакансию") : null) : null);
   }
 
+  /** Не сохранённые при общем итоге: имя и причина сервера («этап уже другой»). */
+  function failuresEl() {
+    if (!notice || !notice.failures || !notice.failures.length) return null;
+    return h("div.note.bad", { role: "alert" }, h("div", "Не сохранено:"), h("ul", { style: "margin:4px 0 0;padding-left:18px" }, notice.failures.map((line) => h("li", line))));
+  }
+
   function board(funnel) {
+    selection = pruneSelection(selection, funnel.stages);   // перерисовка после действия: ушедших с этапа из выбора убираем
     const total = funnelTotals(funnel.stages);
     return [
       noticeEl(funnel),
+      failuresEl(),
       agentBlock(funnel),
       h("div", funnel.stages.map((s) => stageEl(funnel, s, total))),
       total === 0 ? h("p.hint", { style: "margin:10px 6px" },
@@ -332,7 +421,7 @@ export function render(box, ctx) {
     const text = item ? (item.state === "closed" || item.state === "cancelled" ? closedText(item) : openText(item))
       : `Ставок: ${vacancy.headcount} · в работе ${total}`;
     const stateChip = vacancy.state === "closed" ? "закрыта" : vacancy.state === "on_hold" ? "на паузе" : vacancy.state !== "open" ? String(vacancy.state) : "";
-    const chips = [stateChip ? chip(stateChip) : null, ...stageChips(item || {}).map((c) => chip(c.text, c.tone))].filter(Boolean);
+    const chips = [stateChip ? chip(stateChip) : null, item && sourcingStopped(item) ? chip("поиск остановлен", "o") : null, ...stageChips(item || {}).map((c) => chip(c.text, c.tone))].filter(Boolean);
     const pausable = canEdit && (vacancy.state === "open" || vacancy.state === "on_hold");
 
     const panel = h("div", { id: PANEL_ID, role: "tabpanel" });

@@ -1,8 +1,9 @@
 // Решения по человеку без DOM: счётчик знаков, подсказки-причины, выбор вакансии (S11–S13).
 // Тексты — из прототипа (REASONS, SHEET_HINTS, saveSheet).
+import { plural } from "./format.js";
 
-/** Порог комментария по умолчанию (settings.decision_comment_min). Уточняется из ответа сервера, см. minFromError. */
-export const DEFAULT_MIN = 200;
+/** Порог комментария по умолчанию: без минимума, нужен хотя бы один знак (S8). Настройка settings.decision_comment_min может быть выше — число берётся из ответа сервера, см. minFromError. */
+export const DEFAULT_MIN = 1;
 
 export const REASONS = {
   postpone: ["недавно сменил работу", "ждём открытия ставки", "высокие ожидания сейчас", "вернуться после релокации"],
@@ -20,7 +21,13 @@ export const ALL_PROFILES = "По всем профилям — человек �
 /** Знаки комментария: без пробелов по краям, по символам (как len() на сервере), а не по кодовым единицам UTF-16. */
 export const countChars = (text) => [...String(text ?? "").trim()].length;
 export const canSave = (text, min) => countChars(text) >= min;
-export const counterText = (text, min) => `${countChars(text)} из ${min} символов`;
+/** Счётчик: «N из 200 символов»; без минимума (порог 1 и меньше) — «N знаков». */
+export function counterText(text, min) {
+  const count = countChars(text);
+  return min <= 1 ? `${count} ${plural(count, "знак", "знака", "знаков")}` : `${count} из ${min} символов`;
+}
+/** Подпись поля комментария: без минимума — «обязательно»; с порогом число видно в счётчике. */
+export const commentLabel = (min) => (min <= 1 ? "Комментарий (обязательно)" : "Комментарий");
 
 /**
  * Сервер строже клиента: «Комментарий не короче 150 знаков» (решение по человеку, 422 comment_too_short) или
@@ -40,7 +47,7 @@ export function appendReason(text, reason) {
 }
 
 export const resultText = (kind, length) =>
-  `${kind === "reject" ? "Помечен «категорически нет»" : "Отложен на три месяца"}, комментарий на ${length} символов записан и отправлен агенту`;
+  `${kind === "reject" ? "Помечен «категорически нет»" : "Отложен на три месяца"}, комментарий на ${length} ${plural(length, "символ", "символа", "символов")} записан и отправлен агенту`;
 
 /**
  * Куда можно поставить человека при «Сохранить» (в кандидаты): открытые вакансии по кодам его профилей. Порядок — как у сервера

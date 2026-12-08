@@ -728,3 +728,16 @@ table.compare td.out{color:var(--muted)}
 table.compare tfoot th{text-align:left;font-weight:700;position:sticky;left:0;background:var(--card)}
 table.compare tfoot td.total{font-weight:700}
 @media (max-width:720px){.filters2{flex-direction:column;align-items:stretch}.filters2 .field{min-width:0}}
+
+/* hh-integration S3: выбор нескольких людей на этапе и общий итог */
+.mini .pickrow{display:flex;gap:8px;align-items:flex-start}
+.mini .pickrow .open{flex:1;min-width:0}
+.mini .pickrow input.pick{flex:none;width:18px;height:18px;margin:2px 0 0;accent-color:var(--blue-ink);cursor:pointer}
+.mini.picked{background:var(--blue-tint)}
+.pickallrow{display:flex;gap:8px;align-items:center;margin-top:10px;font-size:13px;color:var(--muted);cursor:pointer;width:max-content}
+.pickallrow input{width:18px;height:18px;margin:0;accent-color:var(--blue-ink);cursor:pointer}
+.pickallrow:has(:focus-visible),.mini:has(input.pick:focus-visible){outline:2px solid var(--blue-ink);outline-offset:2px}
+.selbar{position:sticky;bottom:0;z-index:2;display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px -6px -8px;padding:10px 12px;
+  background:var(--card);border-top:1px solid var(--sep);border-radius:0 0 var(--r) var(--r);box-shadow:0 -6px 14px rgba(0,0,0,.06)}
+.selbar[hidden]{display:none}
+.selbar .seltext{font-weight:600;margin-right:auto}

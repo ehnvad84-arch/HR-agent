@@ -1,7 +1,7 @@
 // Окна решений по человеку: «Временно отложить» и «Категорически нет» (общее окно комментария), «Сохранить» (в кандидаты) с выбором вакансии (S11–S13).
 // Используется на «Сегодня» и в «Досье». Всё из API выводится только текстом.
 import {
-  DEFAULT_MIN, HINTS, PLACEHOLDER, REASONS, TITLES, appendReason, canSave, counterText, countChars,
+  DEFAULT_MIN, HINTS, PLACEHOLDER, REASONS, TITLES, appendReason, canSave, commentLabel, counterText, countChars,
   minFromError, pickVacancies, profileOptions,
 } from "./decisions-model.js";
 import { h, uid } from "./dom.js";
@@ -15,10 +15,12 @@ let minChars = DEFAULT_MIN;   // порог из ответа сервера (42
  * Общее окно комментария (S13): подсказки-причины, счётчик знаков, «Сохранить решение» только с порога.
  * Используется для «Временно отложить», «Категорически нет» и закрытия вакансии. Ошибка сервера — под кнопками, окно не закрывается,
  * текст остаётся; порог из ответа 422 запоминается.
- *   send(text) — запрос на сервер (бросает ApiError); before — поля над подсказками (например выбор профиля).
+ *   send(text) — запрос на сервер (бросает ApiError); before — поля над подсказками (например выбор профиля) или функция
+ *   (update) => узел: поле, от которого зависит «Сохранить», сообщает об изменении через update();
+ *   ready() — дополнительное условие кнопки (например «ответ на вопрос выбран»).
  * Возвращает Promise<{saved, length}>.
  */
-export function openCommentSheet({ title, hint, reasons, send, before = null, width = "560px", saveLabel = "Сохранить решение", placeholder = PLACEHOLDER, min = null }) {
+export function openCommentSheet({ title, hint, reasons, send, before = null, width = "560px", saveLabel = "Сохранить решение", placeholder = PLACEHOLDER, min = null, ready: extraReady = null }) {
   const own = min !== null;   // свой порог окна (отклонение передачи): общий для решений по людям не трогаем
   let limit = own ? min : minChars;
   const win = sheet({ title, hint, width });
@@ -31,9 +33,10 @@ export function openCommentSheet({ title, hint, reasons, send, before = null, wi
 
   let busy = false;
   const update = () => {
-    const ready = canSave(comment.input.value, limit);
+    const ready = canSave(comment.input.value, limit) && (!extraReady || extraReady());
     counter.textContent = counterText(comment.input.value, limit);
-    counter.classList.toggle("bad", !ready);
+    counter.classList.toggle("bad", !canSave(comment.input.value, limit));
+    comment.root.querySelector("label").textContent = commentLabel(limit);
     save.disabled = busy || !ready;
   };
 
@@ -44,7 +47,7 @@ export function openCommentSheet({ title, hint, reasons, send, before = null, wi
       update();
     } }, `+ ${reason}`)));
 
-  const form = h("form", { novalidate: true }, before, chips, comment.root,
+  const form = h("form", { novalidate: true }, typeof before === "function" ? before(update) : before, chips, comment.root,
     h("div.sheetfoot", counter,
       h("button.b", { type: "button", onClick: () => win.close("cancel") }, "Отмена"), save),
     status.el);
@@ -54,7 +57,7 @@ export function openCommentSheet({ title, hint, reasons, send, before = null, wi
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const text = comment.input.value.trim();
-    if (!canSave(text, limit) || busy) return;
+    if (!canSave(text, limit) || (extraReady && !extraReady()) || busy) return;
     status.clear();
     busy = true;
     update();

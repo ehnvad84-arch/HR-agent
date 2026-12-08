@@ -1,23 +1,29 @@
-// Окна доски вакансии: «Итог этапа» (S6–S9, S36) и «Отменить последнюю отметку» (S16).
+// Окна доски вакансии: «Итог этапа» (S6–S9, S36; общий итог нескольким — hh-integration S3) и «Отменить последнюю отметку» (S16).
 // Всё из API выводится только текстом. Ошибка сервера — под кнопкой, окно не закрывается, введённое остаётся.
 import { countChars, minFromError } from "../decisions-model.js";
 import { h, uid } from "../dom.js";
 import { personName } from "../people.js";
 import { errorLine, field, sheet } from "../ui.js";
-import { buildMark, OTHER_MIN, otherCounter, outcomeForm, reasonGroups } from "./outcome-model.js";
+import { buildMark, OTHER_MIN, otherCounter, otherLabel, outcomeForm, reasonGroups } from "./outcome-model.js";
+import { buildMarks, marksSave, marksTitle, MARKS_HINT } from "./marks-model.js";
 import { COMMENT_MAX } from "./stages-model.js";
 
 /**
  * Окно «Итог этапа». stages — колонки доски; reasons и min — GET /api/stages → reasons и other_min; preselect — «passed» при перетаскивании.
- * Возвращает Promise<{saved, outcome, name, nextTitle, offerClose}>.
+ * people — несколько выбранных на одном этапе (S3): общий итог без даты встречи и резолюции, POST …/marks; person тогда не нужен.
+ * Возвращает Promise<{saved, outcome, name, nextTitle, offerClose}>; для people ещё reply — ответ сервера {saved, failed, offer_close}.
  */
-export function outcomeSheet({ api, signal, vacancyId, person, slot, stages, reasons, min = OTHER_MIN, hiringManager = "", preselect = "", closed = false }) {
-  const form = outcomeForm({ stages, slot, hiringManager, closed });
-  const name = personName(person);
-  const win = sheet({ title: `Итог этапа: ${name}`, width: "480px" });
+export function outcomeSheet({ api, signal, vacancyId, person, people = null, slot, stages, reasons, min = OTHER_MIN, hiringManager = "", preselect = "", closed = false }) {
+  const bulk = Array.isArray(people) && people.length > 0;
+  const form = outcomeForm({ stages, slot, hiringManager: bulk ? "" : hiringManager, closed });
+  const resolution = bulk ? "" : form.resolution;   // резолюция руководителя и дата встречи — по одному человеку
+  const name = bulk ? marksTitle(people.length) : personName(person);
+  const win = sheet({ title: bulk ? name : `Итог этапа: ${name}`, width: "480px", hint: bulk ? MARKS_HINT : undefined });
   let limit = min;
 
-  const lead = h("div.t2", { style: "margin:0 0 10px" }, [form.stage ? form.stage.title : "", form.resolution].filter(Boolean).join(" · "));
+  const lead = h("div.t2", { style: "margin:0 0 10px" }, [form.stage ? form.stage.title : "", resolution].filter(Boolean).join(" · "));
+  const who = bulk ? h("details", { style: "margin:0 0 10px" }, h("summary.link", `Кто выбран (${people.length})`),
+    h("ul.t2", { style: "margin:6px 0 0;padding-left:18px;max-height:180px;overflow:auto" }, people.map((p) => h("li", personName(p))))) : null;
 
   // варианты исхода: fieldset + legend, радиокнопки с подписями
   const groupName = uid("outcome");
@@ -45,7 +51,7 @@ export function outcomeSheet({ api, signal, vacancyId, person, slot, stages, rea
   comment.root.hidden = true;
 
   const status = errorLine();
-  const save = h("button.b.fill", { type: "submit", disabled: true }, "Сохранить итог");
+  const save = h("button.b.fill", { type: "submit", disabled: true }, bulk ? marksSave(people.length) : "Сохранить итог");
 
   const current = () => (radios.find((r) => r.input.checked) || {}).value || "";
   function fillReasons(outcome) {
@@ -62,34 +68,35 @@ export function outcomeSheet({ api, signal, vacancyId, person, slot, stages, rea
       reasonSelect.dataset.outcome = outcome;
     }
     reasonBox.hidden = !needsReason;
-    when.root.hidden = !(outcome === "passed" && form.askWhen);
+    when.root.hidden = bulk || !(outcome === "passed" && form.askWhen);
     const other = needsReason && reasonSelect.value === "other";
     comment.root.hidden = !outcome;
     counter.hidden = !other;
-    comment.root.querySelector("label").textContent = other ? `Комментарий (обязательно, от ${limit} знаков)`
-      : form.resolution && outcome === "passed" ? "Резолюция руководителя (необязательно)" : "Комментарий (необязательно)";
+    comment.root.querySelector("label").textContent = other ? otherLabel(limit)
+      : resolution && outcome === "passed" ? "Резолюция руководителя (необязательно)" : "Комментарий (необязательно)";
     counter.textContent = otherCounter(comment.input.value, limit);
     counter.classList.toggle("bad", countChars(comment.input.value) < limit);
-    save.disabled = !outcome || (needsReason && !reasonSelect.value);
+    // без минимума (S8) «Другое» ждёт хотя бы один знак: кнопка не активна, пока комментарий пуст
+    save.disabled = !outcome || (needsReason && !reasonSelect.value) || (other && limit <= 1 && countChars(comment.input.value) < 1);
   }
   radios.forEach((r) => r.input.addEventListener("change", () => { status.clear(); sync(); }));
   reasonSelect.addEventListener("change", sync);
   comment.input.addEventListener("input", sync);
 
-  const formEl = h("form", { novalidate: true }, lead, h("div.form", outcomeBox, when.root, reasonBox, comment.root),
+  const formEl = h("form", { novalidate: true }, lead, who, h("div.form", outcomeBox, when.root, reasonBox, comment.root),
     status.el, h("div.sheetfoot", counter, h("button.b", { type: "button", onClick: () => win.close("cancel") }, "Отмена"), save));
   let result = { saved: false };
   formEl.addEventListener("submit", async (event) => {
     event.preventDefault();
     status.clear();
-    const built = buildMark({ slot, outcome: current(), reason: reasonSelect.value, comment: comment.input.value,
-      when: when.input.value, fixedReason: form.fixedReason, min: limit });
+    const fields = { slot, outcome: current(), reason: reasonSelect.value, comment: comment.input.value, fixedReason: form.fixedReason, min: limit };
+    const built = bulk ? buildMarks({ ...fields, items: people.map((p) => p.candidate_id) }) : buildMark({ ...fields, when: when.input.value });
     if (!built.ok) { status.show(built.error); return; }
     save.disabled = true;
     try {
-      const reply = await api.post(`/api/vacancy/${encodeURIComponent(vacancyId)}/candidate/${encodeURIComponent(person.candidate_id)}/mark`,
-        built.payload, { signal });
-      result = { saved: true, outcome: built.payload.outcome, name, offerClose: Boolean(reply && reply.offer_close),
+      const reply = await api.post(bulk ? `/api/vacancy/${encodeURIComponent(vacancyId)}/marks`
+        : `/api/vacancy/${encodeURIComponent(vacancyId)}/candidate/${encodeURIComponent(person.candidate_id)}/mark`, built.payload, { signal });
+      result = { saved: true, outcome: built.payload.outcome, name, offerClose: Boolean(reply && reply.offer_close), reply,
         nextTitle: form.next && built.payload.outcome === "passed" ? form.next.title : "" };
       win.close("saved");
     } catch (error) {

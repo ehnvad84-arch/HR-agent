@@ -4,8 +4,9 @@ import test from "node:test";
 
 import { minFromError } from "../../web/js/decisions-model.js";
 import {
-  CLOSE_HINT, CLOSE_REASONS, buildVacancy, closeResult, closedText, daysBetween, isStarving, openText, originText,
-  profileChoices, staffChoices, vacancyTitle, MANAGER_HINT,
+  CLOSE_HINT, CLOSE_REASONS, SOURCING_NO, SOURCING_YES, buildVacancy, closePayload, closeResult, closedText, createdToast, daysBetween,
+  isStarving, openText, originText, otherOpen, profileChoices, reopenToast, sourcingContinues, sourcingLegend, sourcingStopped,
+  staffChoices, vacancyTitle, MANAGER_HINT,
 } from "../../web/js/screens/vacancies-model.js";
 
 const NOW = new Date(2026, 9, 29);
@@ -51,8 +52,9 @@ test("закрытая вакансия: дата, срок работы и чт
   assert.equal(closedText({ opened_at: "2026-09-01", closed_at: null }, NOW), "Закрыта. Подбор по позиции продолжается: профиль активен, наблюдение не остановлено.");
 });
 
-test("подсказки окна закрытия — из прототипа, со словами про наблюдение", () => {
-  assert.ok(CLOSE_HINT.includes("наблюдение по должности продолжится"));
+test("подсказки окна закрытия — про вопрос «Продолжать поиск» и причины", () => {
+  assert.ok(CLOSE_HINT.includes("продолжать ли поиск людей по должности"));
+  assert.ok(!CLOSE_HINT.includes("не останавливает подбор"));   // теперь решает рекрутер, а не правило «всегда продолжается»
   assert.deepEqual(CLOSE_REASONS, ["человек вышел на работу", "потребность закрыта внутренним переводом", "заявка отозвана заказчиком",
     "ставка заморожена бюджетом", "требования изменились, нужен другой профиль"]);
   assert.equal(closeResult(230), "Вакансия закрыта, комментарий на 230 знаков записан. Подбор по должности продолжается: профиль активен, наблюдение не остановлено.");
@@ -126,4 +128,55 @@ test("S3, S4: плашки набора на карточке — «этапы �
   assert.deepEqual(stageChips({ stages_pending: false, stages_declined: true }), [{ text: "набор отклонён", tone: "r" }]);
   assert.deepEqual(stageChips({ stages_pending: false, stages_declined: false }), []);
   assert.deepEqual(stageChips({}), []);
+});
+
+// ------------------------------------------------------------------ hh-integration S9: «Продолжать поиск людей по должности?»
+
+const SALES = { id: 7, title: "Менеджер по продажам", role_code: "sales", state: "open", keep_sourcing: null, sourcing_paused: false };
+
+test("S9: вопрос и два ответа без умолчания — тексты из спеки", () => {
+  assert.equal(sourcingLegend("Менеджер по продажам"), "Продолжать поиск людей по должности «Менеджер по продажам»?");
+  assert.equal(SOURCING_YES, "Да — люди копятся для следующей вакансии");
+  assert.equal(SOURCING_NO, "Нет — не собирать и не показывать, пока по должности нет открытой вакансии");
+});
+
+test("S9: другая открытая вакансия того же кода — вопрос не задаётся, есть строка «поиск продолжится»", () => {
+  const open = [SALES, { ...SALES, id: 8, title: "Менеджер по продажам (Казань)" }, { id: 9, role_code: "lawyer", state: "open", title: "Юрист" }];
+  assert.equal(otherOpen(SALES, open).id, 8);
+  assert.equal(otherOpen(open[1], open).id, 7);
+  assert.equal(otherOpen({ id: 9, role_code: "lawyer" }, open), null);   // у юриста других нет — вопрос нужен
+  assert.equal(otherOpen(SALES, [SALES]), null);
+  assert.equal(otherOpen(SALES, [SALES, { ...SALES, id: 8, state: "on_hold" }]).id, 8);   // на паузе — вакансия всё ещё есть
+  assert.equal(otherOpen({ id: 7 }, open), null);   // кода должности нет — не гадаем, спрашиваем
+  assert.equal(sourcingContinues({ title: "Менеджер по продажам (Казань)" }), "По должности открыта «Менеджер по продажам (Казань)» — поиск продолжится");
+});
+
+test("S9: тело закрытия — комментарий и ответ; без вопроса keep_sourcing не уходит", () => {
+  assert.deepEqual(closePayload("Вышел", true), { comment: "Вышел", keep_sourcing: true });
+  assert.deepEqual(closePayload("  Вышел  ", false), { comment: "Вышел", keep_sourcing: false });
+  assert.deepEqual(closePayload("Вышел", null), { comment: "Вышел" });
+  assert.deepEqual(closePayload(".", undefined), { comment: "." });
+});
+
+test("S9: итог закрытия — «нет» останавливает поиск, остальное — продолжается", () => {
+  assert.equal(closeResult(230), "Вакансия закрыта, комментарий на 230 знаков записан. Подбор по должности продолжается: профиль активен, наблюдение не остановлено.");
+  assert.equal(closeResult(1, true), "Вакансия закрыта, комментарий на 1 знак записан. Подбор по должности продолжается: профиль активен, наблюдение не остановлено.");
+  assert.equal(closeResult(5, false), "Вакансия закрыта, комментарий на 5 знаков записан. Поиск людей по должности остановлен: он включится с новой вакансией по должности.");
+});
+
+test("S9: закрытая карточка — «поиск остановлен» только у вакансии, которая его остановила", () => {
+  const stopped = { opened_at: "2026-09-01", closed_at: "2026-09-27", keep_sourcing: false, sourcing_paused: true };
+  assert.equal(sourcingStopped(stopped), true);
+  assert.equal(sourcingStopped({ ...stopped, sourcing_paused: false }), false);   // с тех пор открыта новая вакансия
+  assert.equal(sourcingStopped({ ...stopped, keep_sourcing: true }), false);
+  assert.equal(sourcingStopped({ ...stopped, keep_sourcing: null }), false);
+  assert.equal(closedText(stopped, NOW),
+    "Закрыта 27 сентября, была открыта 26 дней. Поиск людей по должности остановлен: он включится с новой вакансией по должности.");
+});
+
+test("S9: тосты — новая вакансия и «Открыть заново» включают поиск", () => {
+  assert.equal(createdToast(true), "Вакансия заведена. Поиск людей по должности снова включён");
+  assert.equal(createdToast(false), "Вакансия заведена");
+  assert.equal(reopenToast(true), "Вакансия открыта заново. Поиск людей по должности снова включён");
+  assert.equal(reopenToast(false), "Вакансия открыта заново, наблюдение уже велось");
 });

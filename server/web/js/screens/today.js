@@ -15,7 +15,7 @@ import { isCabinet } from "../nav-model.js";
 import { chip, face, myScoreChip, personHref, personName, scoreBadge, summaryBlock } from "../people.js";
 import { hashFor } from "../router.js";
 import { emptyCard, errorLine, errorText, field, mountAsync, sheet, toast } from "../ui.js";
-import { otherCounter, otherMin, reasonGroups } from "./outcome-model.js";
+import { otherCounter, otherLabel, otherMin, reasonGroups } from "./outcome-model.js";
 import { buildStalledClose, closeTargets, normalizeToday, reserveOption } from "./today-model.js";
 import {
   EMPTY_SIGNALS, EMPTY_VACANCIES, NO_HANDOFFS, customerLine, hrLine, managerBadge, matchingLabel, normalizeManagerToday, vacancyMeta, zoneTitles,
@@ -177,7 +177,7 @@ async function closeSheet(row, card, env) {
     counter.hidden = !other;
     counter.textContent = otherCounter(comment.input.value, min);
     counter.classList.toggle("bad", countChars(comment.input.value) < min);
-    comment.root.querySelector("label").textContent = other ? `Комментарий (обязательно, от ${min} знаков)` : "Комментарий (необязательно)";
+    comment.root.querySelector("label").textContent = other ? otherLabel(min) : "Комментарий (необязательно)";
   };
   target.addEventListener("change", () => { fill(); sync(); });
   reason.addEventListener("change", sync);

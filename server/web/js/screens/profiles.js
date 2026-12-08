@@ -11,7 +11,7 @@ import { synonymsCard } from "./synonyms-ui.js";
 import { loadResumesButton } from "../hh-load.js";
 import { isCabinet } from "../nav-model.js";
 import { openImportSheet } from "../import-sheet.js";
-import { fitAvailability, fitQuery } from "./base-model.js";
+import { fitAvailability, fitQuery, pausedText } from "./base-model.js";
 import { myPositionsNote, positionStatus, saveLabel } from "./manager-model.js";
 import { weightControl } from "../weight-input.js";
 import {
@@ -24,6 +24,9 @@ import {
 } from "./profiles-model.js";
 
 const DEBOUNCE_MS = 350;
+
+/** «Поиск остановлен»: последняя вакансия должности закрыта с ответом «нет» (hh-integration S9); причина и дата — в подсказке. */
+const stoppedChip = (paused) => (paused ? chip("поиск остановлен", "o", pausedText(paused)) : null);
 let notice = null;   // {id, text}: итог прошлого действия, который показывает экран версии после перехода
 
 /**
@@ -175,6 +178,7 @@ function listScreen(box, ctx) {
         return h("div.li.stretch",
           h("div", h("div", { style: "font-weight:600" }, h("a.main", { href: hashFor("profiles", { id: p.id }) }, p.title)), h("div.sub", rowSub(p))),
           p.pending_id ? chip("есть версия, ждёт утверждения", "o") : null,
+          stoppedChip(p.sourcing_paused),
           h("span.pill", { class: info.pill }, info.text), h("div.rowbtns", fitButton(ctx, p.code, p.title, p.state), load), h("span.chev", "›"));
       })))));
   };
@@ -202,6 +206,7 @@ function listScreen(box, ctx) {
       h("div", h("div", { style: "font-weight:600" }, link ? h("a.main", { href: hashFor("profiles", { id: link }) }, p.title) : p.title),
         h("div.sub", rateText(p), toggle ? [" ", toggle] : null)),
       !mine && p.profile && p.profile.pending_id ? chip("есть версия, ждёт утверждения", "o") : null,
+      stoppedChip(p.profile ? p.profile.sourcing_paused : null),
       mine ? chip(mine.text, mine.tone) : h("span.pill", { class: info.pill }, info.text),
       h("div.rowbtns", fitButton(ctx, p.profile ? p.profile.code : null, p.title, p.profile ? p.profile.state : null), load),
       link ? h("span.chev", "›") : null);

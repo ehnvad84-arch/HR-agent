@@ -123,7 +123,9 @@ test("S7: «Закрыть» — отказ кандидата с причино
   assert.deepEqual(buildStalledClose({ target: targets[0], reason: "no_contact", comment: "" }),
     { ok: true, vacancyId: 3, payload: { slot: 4, outcome: "refused", reason: "no_contact" } });
   assert.equal(buildStalledClose({ target: targets[0], reason: "", comment: "" }).error, "Выберите причину");
-  assert.equal(buildStalledClose({ target: targets[0], reason: "other", comment: "коротко" }).ok, false);
+  assert.equal(buildStalledClose({ target: targets[0], reason: "other", comment: "коротко", min: 100 }).ok, false);   // порог поднят в настройках
+  assert.equal(buildStalledClose({ target: targets[0], reason: "other", comment: "" }).ok, false);   // S8: без минимума, но комментарий нужен
+  assert.equal(buildStalledClose({ target: targets[0], reason: "other", comment: "." }).ok, true);
   assert.equal(buildStalledClose({ target: null, reason: "no_contact" }).error, "У человека нет открытого этапа");
 });
 

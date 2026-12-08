@@ -54,6 +54,13 @@ export const fitBarText = (title) => `Подходящие под «${title}»: 
 export const fitEmptyText = (canLoad) => (canLoad
   ? "Подходящих под эту должность пока нет — загрузите резюме кнопкой «Загрузить резюме HH.ru»" : "Подходящих под эту должность пока нет");
 
+/** Должность на паузе (hh-integration S9): последняя вакансия закрыта с ответом «нет» на «Продолжать поиск». paused — {title, closed_at}. */
+export function pausedText(paused) {
+  if (!paused) return "";
+  const match = /^\d{4}-(\d{2})-(\d{2})/.exec(String(paused.closed_at ?? ""));
+  return `Поиск по должности остановлен при закрытии «${paused.title ?? ""}»${match ? ` ${match[2]}.${match[1]}` : ""}. Включится с новой вакансией по должности`;
+}
+
 export const whereTitle = (where) => WHERE_TITLES[where] || String(where ?? "");
 export const sourceTitle = (code) => SOURCE_TITLES[code] || String(code ?? "");
 export const similarityText = (value) => (typeof value === "number" ? `близко по смыслу: ${Math.round(value * 100)} %` : "");

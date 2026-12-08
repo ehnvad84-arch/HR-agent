@@ -5,7 +5,7 @@ import test from "node:test";
 import { hashFor, parseHash } from "../../web/js/router.js";
 import {
   COLUMNS, MY_COLUMN, apiRequest, ariaSort, canShowFit, columnTitle, filtersActive, fitAvailability, fitBarText, fitEmptyText, fitQuery, fitRoleTitle, nextSort, pageInfo, parseState,
-  similarityText, sourceTitle, vectorsPendingText, stateToQuery, tableColumns, whereTitle,
+  pausedText, similarityText, sourceTitle, vectorsPendingText, stateToQuery, tableColumns, whereTitle,
 } from "../../web/js/screens/base-model.js";
 
 test("колонки таблицы — как в прототипе, у каждой своё имя сортировки для API", () => {
@@ -225,4 +225,13 @@ test("S10: подсказка поиска про резюме без векто
   assert.equal(vectorsPendingText(1), "Ещё 1 резюме не участвует в поиске по смыслу: векторы считаются ночью");
   assert.equal(vectorsPendingText(0), "");
   assert.equal(vectorsPendingText(undefined), "");
+});
+
+test("S9: должность на паузе — «Поиск по должности остановлен при закрытии «…» ДД.ММ. Включится с новой вакансией по должности»", () => {
+  assert.equal(pausedText({ vacancy_id: 7, title: "Менеджер по продажам", closed_at: "2026-12-08" }),
+    "Поиск по должности остановлен при закрытии «Менеджер по продажам» 08.12. Включится с новой вакансией по должности");
+  assert.equal(pausedText({ title: "Юрист", closed_at: "2026-12-08T10:00:00+03:00" }).includes("«Юрист» 08.12."), true);
+  assert.equal(pausedText({ title: "Юрист", closed_at: null }),
+    "Поиск по должности остановлен при закрытии «Юрист». Включится с новой вакансией по должности");
+  assert.equal(pausedText(null), "");
 });

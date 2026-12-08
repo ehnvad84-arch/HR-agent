@@ -10,7 +10,7 @@ import { hashFor } from "../router.js";
 import { emptyCard, errorCard, loadingLine } from "../ui.js";
 import {
   WHERE_VALUES, apiRequest, ariaSort, columnTitle, filtersActive, fitBarText, fitEmptyText, fitRoleTitle, nextSort, pageInfo, parseState,
-  similarityText, sourceTitle, vectorsPendingText, stateToQuery, tableColumns, whereTitle,
+  pausedText, similarityText, sourceTitle, vectorsPendingText, stateToQuery, tableColumns, whereTitle,
 } from "./base-model.js";
 
 const DEBOUNCE_MS = 400;
@@ -26,6 +26,7 @@ export function render(box, ctx) {
   let loadTimer = null;
   let typing = null;
   const seen = { cities: new Set(), sources: new Set(), depts: new Map(), roles: new Map() };
+  let lastPaused = null;        // должность из ?fit= на паузе (S9): {vacancy_id, title, closed_at} из ответа
   let lastItems = [];           // последняя выдача: название должности для плашки, если профили ещё не пришли
   let profiles = [];            // действующие профили: полный список подразделений и должностей для выпадающих списков
 
@@ -226,7 +227,7 @@ export function render(box, ctx) {
         h("button", { type: "button", onClick: () => resetAll() }, "Показать всю базу")));
     } else if (state.fit) {
       mount(vacancyBar, h("div.filterbar",
-        h("span", fitBarText(fitRoleTitle(state.fit, profiles, data ? data.items : lastItems))),
+        h("span", fitBarText(fitRoleTitle(state.fit, profiles, data ? data.items : lastItems)), lastPaused ? ` · ${pausedText(lastPaused)}` : ""),
         h("button", { type: "button", onClick: () => resetFit() }, "Показать всех")));
     } else {
       mount(vacancyBar, null);
@@ -235,6 +236,7 @@ export function render(box, ctx) {
 
   /** Что писать вместо пустой таблицы. */
   function emptyContent() {
+    if (state.fit && lastPaused && !filtersActive(state)) return pausedText(lastPaused);   // S9: пусто, потому что поиск остановлен
     if (state.fit && !filtersActive(state)) {   // по этой должности ещё никого: подсказка, как набрать резюме
       const load = loadResumesButton({ api, signal, session: ctx.session, variant: "fill" });
       return [fitEmptyText(Boolean(load)), load ? h("div", { style: "margin-top:8px" }, load) : null];
@@ -259,6 +261,7 @@ export function render(box, ctx) {
     }
     found.textContent = info.text;
     lastItems = data.items;
+    lastPaused = data.paused || null;
     if (!filtersActive(state) && !state.vacancy && !state.fit) ctx.setBadge("base", data.total);
 
     drawBar(data);
