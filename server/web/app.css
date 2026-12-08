@@ -741,3 +741,23 @@ table.compare tfoot td.total{font-weight:700}
   background:var(--card);border-top:1px solid var(--sep);border-radius:0 0 var(--r) var(--r);box-shadow:0 -6px 14px rgba(0,0,0,.06)}
 .selbar[hidden]{display:none}
 .selbar .seltext{font-weight:600;margin-right:auto}
+
+/* --------------------------------- закладка для hh и добавление с hh (hh-integration S5–S7) --------------------------------- */
+a.b{display:inline-block;font:inherit;font-size:14.5px;font-weight:550;padding:8px 16px;border-radius:999px;background:var(--card2);color:var(--ink);text-decoration:none}
+a.b.fill{background:var(--green-ink);color:var(--on-fill)}
+a.b:focus-visible{outline:2px solid var(--blue-ink);outline-offset:2px}
+.bookrow{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:6px}
+a.bookmark{cursor:grab;padding:11px 22px;font-size:16px;user-select:none}
+a.bookmark:active{cursor:grabbing}
+.bookhint{min-height:1.4em;margin:6px 0 10px;color:var(--ink2)}
+.booksteps{margin:8px 0 14px;padding-left:22px;display:grid;gap:4px}
+.bookpic{margin:0 0 14px;padding:10px 14px;background:var(--card2);border-radius:12px;font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--ink2);overflow:auto;white-space:pre}
+.bookcopy{margin-top:12px}
+.bookcopy summary{cursor:pointer;color:var(--blue-ink)}
+.bookfallback{margin-top:8px}
+.bookaddr{width:100%;box-sizing:border-box;font:12.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.hhknown{align-items:center;gap:16px}
+.hhknown .summary{max-height:none}
+.note:focus-visible{outline:2px solid var(--blue-ink);outline-offset:2px}
+.errorcard:focus-visible{outline:2px solid var(--blue-ink);outline-offset:2px}
+.note.flush{margin-bottom:0}

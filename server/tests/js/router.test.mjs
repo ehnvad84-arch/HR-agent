@@ -64,7 +64,7 @@ test("hashFor и parseHash обратимы", () => {
 });
 
 test("у каждой вкладки есть экран с названием, правом и render()", () => {
-  assert.deepEqual(Object.keys(SCREENS).sort(), [...TAB_ORDER, "access", "person", "stages"].sort());   // «Доступ» — по праву; досье и справочник этапов — экраны без вкладки
+  assert.deepEqual(Object.keys(SCREENS).sort(), [...TAB_ORDER, "access", "person", "stages", "hh-bookmark", "add-hh"].sort());   // «Доступ» — по праву; досье, справочник этапов, закладка и добавление с hh — экраны без вкладки
   for (const [name, screen] of Object.entries(SCREENS)) {
     assert.ok(screen.title, name);
     assert.ok(screen.perm, name);

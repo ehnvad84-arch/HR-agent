@@ -20,7 +20,7 @@ import { closeVacancy, togglePause } from "./vacancy-actions.js";
  * Окно «Новая вакансия»: профиль из базы должностей (только утверждённые), название, ставки, срок, ответственный HR (по умолчанию я)
  * и руководитель-заказчик (подставляется по должности; не нашёлся — пусто с подсказкой «Выберите вручную»). Возвращает Promise<{id, resumed} | null>: resumed — поиск людей по должности снова включён (S9).
  */
-function newVacancySheet({ api, signal, session }) {
+export function newVacancySheet({ api, signal, session }) {
   const win = sheet({ title: "Новая вакансия", width: "520px",
     hint: "Должность берётся из базы должностей: вакансия работает по её утверждённому профилю. Агент сразу покажет подходящих из накопленной базы." });
   const body = h("div", h("p.loading", "Загружаю профили…"));
@@ -196,16 +196,22 @@ export function view(data, env) {
       : emptyCard("Открытых вакансий нет", newButton && h("button.b.fill", { type: "button", onClick: () => env.create() }, "Новая вакансия"))),
     h("h2.sechead", "Закрытые вакансии"),
     closed.length ? h("div.stack", closed.map((v) => withNote(closedCard(v, env), v.id, env))) : h("p.hint", { style: "margin:0 6px" }, "Закрытых вакансий пока нет."),
-    h("h2.sechead", "Откуда вакансия попадает в систему"),
-    h("div.card", h("div.t1", "Рекрутер заводит сам"),
-      h("div.t2", "Должность из базы должностей, число ставок, срок. Агент сразу показывает подходящих из накопленной базы.")),
+    h("h2.sechead", "Откуда люди попадают в воронку"),
+    h("div.stack",
+      h("div.card", h("div.t1", "Рекрутер заводит сам"),
+        h("div.t2", "Должность из базы должностей, число ставок, срок. Агент сразу показывает подходящих из накопленной базы.")),
+      h("div.card", h("div.t1", "Отклики и приглашения с hh"),
+        h("div.t2", "Свяжите вакансию с hh (строка «hh: …» на карточке): новые отклики сами приходят на этап «Отобранные резюме» с пометкой «отклик hh».")),
+      env.canTake ? h("div.card", h("div.t1", "Закладка для hh"),
+        h("div.t2", "Нашли человека на hh сами? Закладка «В портал» на панели браузера добавляет его в воронку вакансии одним нажатием."),
+        h("div.btns", h("button.b", { type: "button", onClick: () => env.go("hh-bookmark") }, "Закладка для hh"))) : null),
   ];
 }
 
 export function render(box, ctx) {
   if (isCabinet(ctx.session.user)) return renderManagerList(box, ctx);   // «Мои вакансии»: без «Новой вакансии» и «Закрыть»
   const { api, signal, session } = ctx;
-  const env = { api, signal, go: ctx.go, canEdit: session.can("vacancy.edit"), notes: new Map(), focusAfter: null };
+  const env = { api, signal, go: ctx.go, canEdit: session.can("vacancy.edit"), canTake: session.can("person.take"), notes: new Map(), focusAfter: null };
   const draw = (data) => {
     ctx.setBadge("vacancies", data.open.length || "");
     env.focusAfter = null;

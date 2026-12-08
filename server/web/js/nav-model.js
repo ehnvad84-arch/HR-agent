@@ -37,7 +37,8 @@ export function activeTab(routeName, nav) {
   if (nav.tabs.includes(routeName)) return routeName;
   if (routeName === "person") return nav.tabs.includes("base") ? "base" : null;
   if (nav.kind === "cabinet") return { funnel: "vacancies" }[routeName] || null;
-  return { stages: "funnel" }[routeName] || null;   // справочник этапов — внутри «Воронки»
+  // справочник этапов — внутри «Воронки»; закладка и добавление с hh — внутри «Вакансий»
+  return { stages: "funnel", "hh-bookmark": "vacancies", "add-hh": "vacancies" }[routeName] || null;
 }
 
 /**
