@@ -31,7 +31,7 @@ function signalCard(row, env) {
   const reason = alertReason(row.reason);
   const dossier = () => env.go("person", { id: row.person_id }, signalRole(row));
   const profiles = row.role_profile_id ? [{ role_profile_id: row.role_profile_id, role_title: row.role_title, score: row.score }] : [];
-  /** «Временно отложить» и «Категорически нет»: общее окно комментария (200 знаков); после сохранения карточка гаснет. */
+  /** «Временно отложить» и «Категорически нет»: общее окно комментария (обязателен, любой длины); после сохранения карточка гаснет. */
   const decide = (kind) => async () => {
     const result = await openDecisionSheet({ api: env.api, signal: env.signal, kind, person: row, matches: profiles });
     if (!result.saved) return;
