@@ -70,11 +70,12 @@ PRD: docs/PRD.md; ответы ОП — `docs/work/hr-feedback-2026-12/` (отв
   — чип «пропущен» и причина («hh не отвечает», «нет доступа к откликам: сообщите администратору»); `schemaNotices`
   (`schema-model.js:153`) «Отклики с hh не собираются: <причина>. Остальное работает»; в шапке вакансии — `.chip.o`
   «отклики не собираются — причина в «Схеме»».
-- **S5 закладка (U4).** «Закладка для hh» — внизу «Вакансий» (`vacancies.js:189`, заголовок «Откуда люди попадают в
-  воронку») и в `guide.js`. «В портал» — `<a class="b fill">`; `h()` такие адреса отбрасывает (`dom.js:13`), href ставит
-  функция по шаблону, меняется только `location.origin`. Закладка передаёт только id резюме из адреса hh (страницу не
-  читает, never.md) в новую вкладку. Щелчок в портале — «Перетащите кнопку на панель закладок»; без мыши — «Скопировать
-  адрес закладки» (`clipboard.js`) и шаги через Ctrl+D. Картинка — текстом в `pre` `aria-hidden`, шаги — списком `ol`.
+- **S5 закладка (U4).** «Закладка для hh» — внизу «Вакансий» (`vacancies.js:189`, раздел «Откуда вакансия попадает в
+  систему» переименовать в «Откуда люди попадают в воронку») и в `guide.js`. «В портал» — `<a class="b fill">`; `h()`
+  такие адреса отбрасывает (`dom.js:13`), href ставит функция по шаблону, меняется только `location.origin`. Закладка
+  передаёт только id резюме из адреса hh (страницу не читает, never.md) в новую вкладку. Щелчок в портале — «Перетащите
+  кнопку на панель закладок»; без мыши — «Скопировать адрес закладки» (`clipboard.js`) и шаги через Ctrl+D. Картинка —
+  текстом в `pre` `aria-hidden`, шаги — списком `ol`.
 - **S6–S7 добавление (U5).** К hh экран не обращается. Резюме в базе — превью: `face`, ФИО, должность, город,
   `summaryBlock` (`people.js:70`: опыт, ожидания, дата обновления, 5 навыков), без контактов, текста и ссылок; иначе —
   «Скачается при «Добавить»: 1 просмотр из лимита (осталось N)». Открытые вакансии — `label.choice`, выбрана последняя
@@ -94,7 +95,7 @@ PRD: docs/PRD.md; ответы ОП — `docs/work/hr-feedback-2026-12/` (отв
   «База» с `?fit=` — `emptyCard` «Поиск по должности остановлен при закрытии «…» ДД.ММ. Включится с новой вакансией по
   должности»; тост новой вакансии — «Поиск людей по должности снова включён».
 - **S10 досье.** Ссылки из воронки, «Базы» с `?vacancy=`/`?fit=`, «Сегодня» (должность сигнала с наибольшим баллом) и
-  «Базы должностей» несут `#/person/<id>?role=<role_profile_id>` (`people.js:9`). В `view` (`person.js:406`) сверху
+  «Базы должностей» несут `#/person/<id>?role=<role_profile_id>` (`people.js:9`). В `view` (`person.js:403`) сверху
   `matchCard` этой должности, значок балла в шапке (`person.js:155`) — по ней; остальные — `details.card` «Ещё подходит:
   N», строка «должность · балл» раскрывает свой `matchCard`; разбор моделью (`person.js:474`) — сразу только у верхней.
   Без `role` — лучший балл. Не засчитана — «По должности «…» не подходит: не совпали ни навыки, ни название». Печать
@@ -112,14 +113,16 @@ PRD: docs/PRD.md; ответы ОП — `docs/work/hr-feedback-2026-12/` (отв
 Всё в `server/hr/` (AD-1); к hh — только GET через `hh.Api` (`hh.py:174`), на hh ничего не отправляется (S3, never.md).
 
 - **S1–S2 `hh_responses.py`** (новый; задача `collect_hh_responses`). Новый отклик или приглашение (ключ — id отклика),
-  одна транзакция: наблюдение из `resume` отклика (`raw` как пришёл, AD-3 25.10) → человек `pipeline.process(force=True)`
-  без порога (`pipeline.py:412`): тот же id резюме, иначе `owner.id` (hh-api.md:105), иначе обычная сшивка → кандидат,
-  если нет: `fio` из `last/first/middle_name` (скрыты — ярлык), `consent candidate_initiated`, канал «hh: отклик»,
-  `owner_id` — ответственный вакансии → `stages.enter(origin='hh_response')` (`stages.py:365`) от служебного `agent`. Тот
-  же человек другим резюме или из поиска — тот же кандидат, `enter` без изменений, отклик `repeated`. `contact` — только
-  кнопкой «Открыть контакт» (`contact_hh.py:103`): `FULL`, без списания, `resume.url` с `topic_id`. Полное резюме —
-  `resume.url`, предел `hh_response_resume_per_day`; исчерпан — в воронке с коротким, полное — следующим прогоном.
-  Закрытая вакансия откликов не берёт, после паузы заберёт (опрос по id отклика).
+  одна транзакция: наблюдение из `resume` отклика (`raw` как пришёл, AD-3 25.10) → человек
+  `pipeline.process(force=True)` без порога (`pipeline.py:412`): тот же id резюме, иначе `owner.id` (hh-api.md:105),
+  иначе обычная сшивка → кандидат, если нет: `fio` из `last/first/middle_name` (скрыты — ярлык), `consent
+  candidate_initiated`, канал «hh: отклик», `owner_id` — ответственный вакансии → `stages.enter(origin='hh_response')`
+  (`stages.py:365`) от служебного `ruware-agent`; сигналы человека `new` → `taken` (`decisions.py:82`), в «Сегодня» его
+  нет. Тот же человек другим резюме или из поиска — тот же кандидат, `enter` без изменений, отклик `repeated`; кандидат
+  на этапе другой вакансии встаёт во вторую, его статус не меняется. `contact` — только кнопкой «Открыть контакт»
+  (`contact_hh.py:103`): `FULL`, без списания, `resume.url` с `topic_id`. Полное резюме — `resume.url`, предел
+  `hh_response_resume_per_day`; исчерпан — в воронке с коротким, полное — следующим прогоном. Закрытая и на паузе не
+  опрашиваются; после «Снять с паузы» и «Открыть заново» добирает.
 - **S3 `stages.mark_many`.** Каждый человек — `stages.mark` в своей точке сохранения; ответ — сохранённые и нет.
 - **S5–S7 `hh_add.py`** (новый). Закладку собирает интерфейс из `location.origin` (туннель `localhost:<порт>` или адрес
   сервера); адрес сменился — ставят заново. Превью к hh не ходит: известное резюме — из базы, иначе
@@ -152,17 +155,18 @@ PRD: docs/PRD.md; ответы ОП — `docs/work/hr-feedback-2026-12/` (отв
 | `POST /api/hh/resume/{rid}/add` | `person.take` | `{vacancy_id}` → `{person_id, candidate_id, slot}` | 409 `already_in_funnel`, `vacancy_not_open`; 429 `view_limit`; 404 `resume_gone`; 503 |
 | `POST /api/vacancy/{id}/close` | `vacancy.edit` | `{comment ≥ 1, keep_sourcing}` → `{state, sourcing}` | 422 нет `keep_sourcing` при последней вакансии должности |
 | `GET /api/person/{id}/dossier` | `base.read` scoped | `?role_profile_id=` → + `focus` | 404 вне скоупа (AD-7) |
-| `GET /api/base?by=name&q=` | `base.read` + `scope.all` | → items + `stages[]` | 403 руководителю; 422 короткий запрос |
+| `GET /api/base?by=name&q=` | `base.read` + `Scope.all` (право `base.all`) | → items + `stages[]` | 403 руководителю; 422 короткий запрос |
 
 `rid` — `^[0-9a-f]{20,64}$`; тексты 429/404 — из S7; новые маршруты чтения — под `routes_unscoped` (AD-7).
 
 **Данные.** `014_hh_integration.sql`, только добавляет (AD-8): `ops.hh_vacancy_link` (`vacancy_id` FK, `hh_vacancy_id`,
-`hh_name`, `hh_area`, `linked_by/at`, `unlinked_at`, `seen_count`, `polled_at`, `poll_error`; UNIQUE `hh_vacancy_id`
-WHERE `unlinked_at IS NULL` — S1); `ops.hh_response` (`negotiation_id` PK, `link_id`, `resume_id`, `owner_id`,
-`candidate_id`, `kind`, `employer_state`, `hh_created_at`, `received_at`, `full_at`, `repeated`); `ops.rate_gate`
-(`source` PK, `last_at`); `ops.candidate_vacancy.origin` (NULL, `hh_response`, `hh_bookmark`); индексы
-`observation ((raw->'owner'->>'id'))` и gin trgm на `translate(<last_name first_name middle_name из raw>, 'Ёё', 'Ее')`
-WHERE есть `last_name`, на `translate(candidate.fio, …)`; `app_user` `agent` (`is_active=false`, входа нет).
+`hh_name`, `hh_area`, `linked_by/at`, `unlinked_at`, `seen_count`, `polled_at`, `poll_error`, курсор опроса; S1 —
+`EXCLUDE USING btree (hh_vacancy_id WITH =) WHERE (unlinked_at IS NULL)` в `CREATE TABLE`, линтер запрещает `CREATE
+UNIQUE INDEX`); `ops.hh_response` (`negotiation_id` PK, `link_id`, `resume_id`, `owner_id`, `candidate_id`, `kind`,
+`employer_state`, `hh_created_at`, `received_at`, `full_at`, `repeated`); `ops.rate_gate` (`source` PK, `last_at`);
+`ops.candidate_vacancy.origin` (NULL, `hh_response`, `hh_bookmark`); индексы `observation ((raw->'owner'->>'id'))` и gin
+trgm на `translate(<last_name first_name middle_name из raw>, 'Ёё', 'Ее')` WHERE есть `last_name`, на
+`translate(candidate.fio, …)`; служебный `app_user` `ruware-agent` (не имя роли, `is_active=false`, входа нет).
 `ops.change_default`: `hh_responses_every_min` 30, `hh_responses_hours` 08:00–20:00, `hh_responses_days` пн–пт,
 `hh_response_resume_per_day` 300, `hh_responses_max_pages` 100, `core_title_min` 0.5, `fio_search_min_len` 2,
 `decision_comment_min` 200 → 1, `stage_fail_other_min` 100 → 1. `015_comment_any_length.sql` с `-- contract:
@@ -171,26 +175,29 @@ WHERE есть `last_name`, на `translate(candidate.fio, …)`; `app_user` `ag
 `test_decisions.py::test_s13_short_comment_422_and_db_check`, `test_vacancies.py::test_s23_close_requires_200_chars_and_keeps_sourcing`,
 `test_migrate.py::test_s7_other_comment_min_setting`, `test_stages_api.py::test_s7_other_min_in_library_from_settings`.
 
-**hh API** (OpenAPI, 08.12). `GET /employers/{eid}/vacancies/active?all_accessible=true` (`per_page` ≤ 50) — список S1
-и `counters.invitations_and_responses`, опрос глубже — только если счётчик изменился; видны вакансии менеджера `hh-auth`
-и доступные ему (свои учётки рекрутеров — доступ даёт администратор аккаунта hh, ОБНОВЛЕНИЕ_портала.md §9).
-`GET /negotiations?vacancy_id=` — коллекции (все отклики = все коллекции); `GET collections[].url` (≤ 50, новые первыми,
-до страницы без новых id); `GET resume.url` — группы 1 и 3 `method_access` («работа с откликами», «резюме с откликом»),
-их же проверяет `selftest` (`hh.py:237`); ссылки из ответа — только `https` и хост `HH_API` (`contact_hh.py:129`). Таймер
-`ruware-hh-responses.timer` раз в 15 мин; вне часов, дней и чаще `every_min` — выход без запросов. Пустой опрос — 1–2
-запроса, ~200 откликов в день ≈ 500–700. 1 запрос/с на все процессы — шлюз `ops.rate_gate` в `hh.Api.get` и обновлении
-токена; блокировка задачи своя, не `source:hh` (сбор 18:00 её не держит). Отказы (`hh.py:153`): токен → «пройдите
-hh-auth»; нет групп или оплаты → «нет доступа к откликам hh»; `view_limit_exceeded` → без полных резюме; капча, 429 → стоп
-прогона; 5xx → повтор 5/15 с (`hh.py:130`), затем вакансия пропускается; таймаут 30/10 с (`http.py:11`); 404 вакансии →
-`poll_error` «на hh в архиве». S4: ошибка → `ops.job_run` («Схема») и `load_check.notify` не чаще
-`load_alarm_repeat_hours`; в `LOADS` не входит (иначе письмо каждые 30 мин). Риск: что списывает пакет `API_LIMITED`
-(23 000 до 26.01) и лимит просмотров — замер `limits_today` до и после первого прогона.
+**hh API** (OpenAPI, 08.12). `GET /employers/{eid}/vacancies/active?all_accessible=true` (`per_page` ≤ 50) — список S1 и
+`counters.invitations_and_responses`, опрос глубже — только если счётчик изменился; видны вакансии менеджера `hh-auth` и
+доступные ему (свои учётки рекрутеров — доступ даёт администратор аккаунта hh, ОБНОВЛЕНИЕ_портала.md §9). `GET
+/negotiations?vacancy_id=` — коллекции (все отклики = все коллекции); `GET collections[].url` (≤ 50, новые первыми) до
+страницы старше курсора, не дальше `hh_responses_max_pages`. Курсор — `hh_created_at` последнего полностью пройденного
+опроса, у новой связи — `linked_at` (отклики до связи не берутся); курсор и `seen_count` сдвигаются только после полного
+прохода, прерванный прогон добирает следующий. `GET resume.url` — группы 1 и 3 `method_access` («работа с откликами»,
+«резюме с откликом»), их же проверяет `selftest` (`hh.py:237`). Таймер `ruware-hh-responses.timer` раз в 15 мин
+(`install_autostart.sh`, `TIMERS`, `load_check.TITLES` и `SCHEDULE`); вне часов, дней и чаще `every_min` — выход без
+запросов. Пустой опрос — 1–2 запроса, ~200 откликов в день ≈ 500–700. 1 запрос/с на все процессы — шлюз `ops.rate_gate`
+(AD-9) в каждом `limiter.wait("hh")`; блокировка задачи своя, не `source:hh` (сбор 18:00 её не держит). Отказы
+(`hh.py:153`): токен → «пройдите hh-auth»; нет групп или оплаты → «нет доступа к откликам hh»; `view_limit_exceeded` →
+без полных резюме; капча, 429 → стоп прогона; 5xx → повтор 5/15 с (`hh.py:130`), затем вакансия пропускается; таймаут
+30/10 с (`http.py:11`); 404 вакансии → `poll_error` «на hh в архиве». S4: ошибка → `ops.job_run` («Схема») и
+`load_check.notify` не чаще `load_alarm_repeat_hours`; в `LOADS` не входит (иначе письмо каждые 30 мин). Риск: что
+списывает пакет `API_LIMITED` (23 000 до 26.01) и лимит просмотров — замер `limits_today` до и после первого прогона.
 
 ## Безопасность — backend-architect
 
 - **Данные и секреты.** Отклики без отбора рекрутером несут ФИО и контакты в `observation.raw` — ПДн больше. Основание —
-  `candidate_initiated`, срок — `retention_candidate_years`; в полях `person` и логах ФИО нет, журнал задачи — только
-  числа. Новых секретов нет; токен hh (`ops.oauth_token`, зашифрован) — только для GET, тест: к hh нет не-GET, кроме `/token`.
+  `candidate_initiated`, срок — `retention_candidate_years`; ФИО и контакты не уходят в запрос к модели, в текст для
+  вектора и в логи, в полях `person` ФИО нет, журнал задачи — только числа. Новых секретов нет; токен hh
+  (`ops.oauth_token`, зашифрован) — только для GET, тест: к hh нет не-GET, кроме `/token`.
 - **Входы и права.** Маршруты — сессия, `role_permission` на сервере, CSRF и `Origin` на изменения (`auth.py:182`);
   задача по таймеру; ответы hh. Руководитель видит откликнувшихся только в скоупе (AD-7), ФИО — по AD-3 (30.10), без
   контактов; поиск по ФИО — 403. `audit_log`: `hh_add` (кто, резюме, вакансия, списан ли просмотр), связь и отвязка
@@ -200,12 +207,13 @@ hh-auth»; нет групп или оплаты → «нет доступа к 
   внутренний хэш `#/…`. Подсунутый id: `rid` проверяется до вставки в `/resumes/{id}`, добавление — кнопкой, один
   просмотр из общего предела, журнал. Закладка берёт из адреса hh только id; код — из `location.origin` через `JSON.stringify`.
 - **Ответы hh — недоверенные.** Выводятся текстом (`h()`, без `innerHTML`); ссылки (`resume.url`, `collections[].url`) —
-  только `https` и хост `HH_API`, иначе токен ушёл бы по чужому адресу; `ai_assistant` и анкеты отклика в модель не идут.
+  только `https` и хост `HH_API` (`contact_hh.py:129`), иначе токен ушёл бы по чужому адресу; `ai_assistant` и анкеты
+  отклика в модель не идут.
 
 | MITRE ATLAS (модель: `explain`, `embed`; балл — код, AD-2) | Мера |
 |---|---|
 | AML.T0051 инъекция через текст отклика в объяснение | текст — данные в разметке, у модели нет инструментов, ответ — только текст |
-| AML.T0057 утечка ПДн в модель: ФИО и контакты в `raw` | промпт и вектор — из белого списка полей; тест: ФИО и телефон отклика не уходят в запрос |
+| AML.T0057 утечка ПДн в модель: ФИО и контакты в `raw` | промпт и вектор — из белого списка полей; тест: ФИО и контакты не уходят в запрос к модели, в текст для вектора и в логи |
 | AML.T0043 набивка ключей ради балла | отклик в воронке при любом балле, решает человек; S10 не даёт баллов без совпадений |
 | AML.T0034 расход: поток откликов | `llm_calls_per_day`, `hh_response_resume_per_day`, `hh_responses_max_pages` |
 
@@ -225,7 +233,8 @@ hh-auth»; нет групп или оплаты → «нет доступа к 
 | Что видит руководитель | как в v1.3.0 | ответ ОП 08.12 | — |
 | Пустое резюме | показывать как всех, с низким баллом | ответ ОП 08.12 | отдельный список |
 | Отклик hh и зоны AD-3 | откликнувшийся — сразу кандидат (`candidate_initiated`); сырой ответ — в `raw`; `contact` — только кнопкой «Открыть контакт», в `audit_log` → architecture.md (уточнение AD-3) | воронка держит только кандидатов; человек сам прислал резюме; контакт открывает человек | контакты отклика сразу в `contact`; отклик только в зоне наблюдения |
-| Частота запросов к hh из разных процессов | общий шлюз `ops.rate_gate`: 1 запрос/с на все процессы → architecture.md | закладка, опрос откликов и сбор 18:00 идут одновременно | только блокировка `source:hh`: закладка ждёт конца сбора, опрос пропускает такты |
+| Частота запросов к hh из разных процессов | общий шлюз `ops.rate_gate`: 1 запрос/с на все процессы → architecture.md, AD-9 | закладка, опрос откликов и сбор 18:00 идут одновременно | только блокировка `source:hh`: закладка ждёт конца сбора, опрос пропускает такты |
+| Отклики, пришедшие до связи вакансии | не берутся: курсор новой связи — `linked_at` | связь — решение рекрутера с этого момента; решено главной сессией 08.12, авт. | забрать все отклики вакансии |
 | Где флаг «поиск по должности» (S9) | выводится из `vacancy.keep_sourcing` последней закрытой вакансии | поле уже есть в схеме, включение новой вакансией — без кода | своя таблица `ops.role_sourcing` |
 | Чьи вакансии hh видит портал | отложено до реализации: триггер — первая установка у заказчика. Сейчас — менеджера `hh-auth` и доступные ему (`all_accessible=true`) | свои учётки рекрутеров — доступ выдаёт администратор аккаунта hh: строка в инструкции админу | — |
 
