@@ -458,6 +458,13 @@ def test_hh_integration_settings(conn):
     assert set(expected) <= logged
 
 
+
+def test_hh_review_016_cursor_overlap_setting(conn):
+    """Ревью m1: перекрытие курсора опроса откликов — умолчание 120 через ops.change_default (выпуск 016)."""
+    assert db.setting(conn, "hh_responses_cursor_overlap_minutes") == 120
+    assert db.val(conn, """SELECT count(*) FROM agent_change WHERE note LIKE 'выпуск 016%%'
+                           AND after->>'setting' = 'hh_responses_cursor_overlap_minutes'""") == 1
+
 def test_ruware_agent_service_user_cannot_log_in(conn):
     """S2: отметки откликов ставит служебный ruware-agent — не имя роли (conftest), неактивен, без пароля."""
     from hr import auth

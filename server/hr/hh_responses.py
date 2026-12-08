@@ -304,10 +304,12 @@ def _mark(conn_factory: ConnFactory, link: dict, now: datetime, error: str | Non
 
 
 def _walk(conn_factory: ConnFactory, api: hh.Api, link: dict, now: datetime, pages_left: int, counts: dict,
-          stats: JobStats) -> tuple[bool, datetime]:
-    """Все коллекции откликов вакансии, новые первыми, до страницы старше курсора. (пройдено ли целиком, самый
-    новый принятый отклик). Отклики старше курсора (у новой связи — linked_at) не берутся."""
+          stats: JobStats, overlap: timedelta = timedelta(0)) -> tuple[bool, datetime]:
+    """Все коллекции откликов вакансии, новые первыми, до страницы старше границы. (пройдено ли целиком, самый
+    новый принятый отклик). Граница — курсор минус перекрытие (отклик бывает виден в выдаче позже более нового;
+    уже принятые гасит ключ отклика), но не раньше linked_at: отклики до связи не берутся."""
     cursor = link["cursor_at"] or link["linked_at"]
+    floor = max(cursor - overlap, link["linked_at"])
     newest = cursor
     for col in api.negotiations(link["hh_vacancy_id"]).get("collections") or []:
         page = 0
@@ -319,7 +321,7 @@ def _walk(conn_factory: ConnFactory, api: hh.Api, link: dict, now: datetime, pag
             older = False
             for it in d.get("items") or []:
                 created = _dt(it.get("created_at"))
-                if created is not None and created < cursor:
+                if created is not None and created < floor:
                     older = True
                     continue
                 with conn_factory() as conn:
@@ -333,7 +335,7 @@ def _walk(conn_factory: ConnFactory, api: hh.Api, link: dict, now: datetime, pag
 
 
 def _poll(conn_factory: ConnFactory, api: hh.Api, link: dict, active: dict, max_pages: int, now: datetime,
-          counts: dict, stats: JobStats) -> None:
+          counts: dict, stats: JobStats, overlap: timedelta = timedelta(0)) -> None:
     """Одна связанная вакансия: глубже списка вакансий — только при смене counters.invitations_and_responses.
     Курсор и seen_count сдвигаются только после полного прохода; прерванный добирает следующий опрос."""
     hv = active.get(link["hh_vacancy_id"])
@@ -344,7 +346,7 @@ def _poll(conn_factory: ConnFactory, api: hh.Api, link: dict, active: dict, max_
     if counter is not None and counter == link["seen_count"]:
         return _mark(conn_factory, link, now)
     try:
-        complete, newest = _walk(conn_factory, api, link, now, max_pages, counts, stats)
+        complete, newest = _walk(conn_factory, api, link, now, max_pages, counts, stats, overlap)
     except httpx.HTTPStatusError as e:   # 5xx — после повторов hh.Api; 404 — вакансию на hh убрали в архив
         stats.skipped += 1
         return _mark(conn_factory, link, now, ARCHIVED if e.response.status_code == 404
@@ -416,6 +418,7 @@ def collect_hh_responses(conn_factory: ConnFactory, *, http: httpx.Client | None
         links = [lk for lk in _open_links(conn) if _link_due(lk, now, every)]
         max_pages = int(setting(conn, "hh_responses_max_pages", 100))
         cap = int(setting(conn, "hh_response_resume_per_day", 300))
+        overlap = timedelta(minutes=float(setting(conn, "hh_responses_cursor_overlap_minutes", 120)))
         budget = PageBudget(int(setting(conn, "crawl_max_pages", 2000)), stats)
     stats.extra = {"vacancies": len(links), **counts}
     if not links:
@@ -425,7 +428,7 @@ def collect_hh_responses(conn_factory: ConnFactory, *, http: httpx.Client | None
     try:
         active = {str(v.get("id")): v for v in api.vacancies()}
         for link in links:
-            _poll(conn_factory, api, link, active, max_pages, now, counts, stats)
+            _poll(conn_factory, api, link, active, max_pages, now, counts, stats, overlap)
             done.add(link["id"])
         _fill_full(conn_factory, api, [lk["id"] for lk in links], cap, now, counts, stats)
     except hh.BudgetExhausted:

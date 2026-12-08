@@ -8,3 +8,8 @@ ALTER TABLE vacancy ADD COLUMN IF NOT EXISTS closed_ts timestamptz;
 -- S2 (ревью M3): полное резюме отклика недоступно — hh ответил 404, 410 или 403 на resume.url (резюме скрыто или
 -- удалено) либо ссылка не на hh. Такой отклик больше не запрашивается и не тратит суточный предел.
 ALTER TABLE ops.hh_response ADD COLUMN IF NOT EXISTS full_unavailable_at timestamptz;
+
+-- S2 (ревью m1): курсор опроса откликов с перекрытием — отклик, ставший видимым в выдаче hh позже более нового,
+-- не теряется; повторы в перекрытии гасит ключ отклика (ops.hh_response.negotiation_id). AD-8: через change_default.
+SELECT ops.change_default('016', 'hh_responses_cursor_overlap_minutes', NULL, '120',
+                          'минут перекрытия курсора опроса откликов hh');

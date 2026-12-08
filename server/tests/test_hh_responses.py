@@ -605,7 +605,9 @@ def test_s02_responses_before_link_not_taken_and_paging_stops(conn, conn_factory
 
 def test_s02_counter_unchanged_no_deeper_changed_goes_to_cursor(conn, conn_factory, s5, rclock):
     """Счётчик hh не изменился — один запрос списка вакансий. Изменился — до страницы старше курсора: новый
-    отклик принят, тот же человек другим резюме — повтор без новой отметки, уже принятый — без записи."""
+    отклик принят, тот же человек другим резюме — повтор без новой отметки, уже принятый — без записи.
+    Граница — сам курсор (перекрытие выключено; с перекрытием — test_s02_late_visible_response_not_lost)."""
+    db.run(conn, "UPDATE settings SET value = '0' WHERE key = 'hh_responses_cursor_overlap_minutes'")
     h1 = T0 - timedelta(hours=1)
     f = RespFake(counters={"9101": 1}, cols={("9101", "response"): [[resp(1, h1)]]})
     assert collect(conn_factory, f, rclock).ok
@@ -630,6 +632,26 @@ def test_s02_counter_unchanged_no_deeper_changed_goes_to_cursor(conn, conn_facto
     assert db.val(conn, "SELECT repeated FROM ops.hh_response WHERE negotiation_id = 'n5'") is True
     assert len(stages_of(conn, cid)) == 1
 
+
+
+def test_s02_late_visible_response_not_lost(conn, conn_factory, s5, rclock):
+    """Ревью m1: отклик, появившийся в выдаче hh позже более нового (created_at раньше курсора), не теряется —
+    курсор опроса берётся с перекрытием hh_responses_cursor_overlap_minutes (умолчание 120); уже принятые в
+    перекрытии гасит ключ отклика (known), старше перекрытия — не берутся."""
+    assert db.val(conn, "SELECT value FROM settings WHERE key = 'hh_responses_cursor_overlap_minutes'") == 120
+    h2 = T0 - timedelta(minutes=30)
+    f = RespFake(counters={"9101": 1}, cols={("9101", "response"): [[resp(2, h2)]]})
+    assert collect(conn_factory, f, rclock).ok
+    assert link_row(conn, s5["link"]["id"])["cursor_at"] == h2
+    rclock.advance(31 * 60)
+    late, stale = h2 - timedelta(minutes=90), h2 - timedelta(minutes=150)
+    f.counters["9101"] = 3
+    f.cols[("9101", "response")] = [[resp(2, h2), resp(1, late), resp(3, stale)]]
+    res = collect(conn_factory, f, rclock)
+    assert res.ok and (res.stats.extra["new"], res.stats.extra["known"]) == (1, 1)
+    got = {r["negotiation_id"] for r in db.rows(conn, "SELECT negotiation_id FROM ops.hh_response")}
+    assert got == {"n1", "n2"}
+    assert link_row(conn, s5["link"]["id"])["cursor_at"] == h2
 
 @pytest.mark.parametrize("when, why", [
     (datetime(2026, 12, 8, 18, 0, tzinfo=UTC), "вне часов"),     # 21:00 по Москве
