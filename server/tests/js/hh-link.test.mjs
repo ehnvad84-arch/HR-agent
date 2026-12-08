@@ -80,6 +80,19 @@ test("S1: связанная с другой вакансией — недост
   assert.equal(rows[3].meta, "связана с другой вакансией портала");
 });
 
+test("ревью M2: связанная с закрытой вакансией — доступна, связь перейдёт сюда", () => {
+  const items = [
+    { hh_id: "9106", name: "Схемотехник", area: "Москва", responses: 3, published_at: null, linked_vacancy: { vacancy_id: 9, title: "Схемотехник, 2025", closed: true } },
+    { hh_id: "9107", name: "Кладовщик", area: null, responses: null, published_at: null, linked_vacancy: { vacancy_id: null, title: null, closed: true } },
+  ];
+  const [seen, unseen] = hhRows(items, { vacancyId: 3 });
+  assert.equal(seen.disabled, false);
+  assert.equal(seen.current, false);
+  assert.equal(seen.note, "была у закрытой «Схемотехник, 2025» — связь перейдёт сюда");
+  assert.equal(unseen.disabled, false);
+  assert.equal(unseen.note, "была у закрытой вакансии портала — связь перейдёт сюда");
+});
+
 test("S1: связанная с этой вакансией — доступна и помечена как текущая", () => {
   const row = hhRows(ITEMS, { vacancyId: 3 })[4];
   assert.equal(row.disabled, false);

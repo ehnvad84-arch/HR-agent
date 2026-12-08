@@ -141,6 +141,33 @@ def test_s01_second_link_of_same_hh_vacancy_409(conn, api, prof, boss, fake):
     assert active_links(conn, second) == []
 
 
+
+def test_s01_new_vacancy_links_hh_vacancy_of_closed_one(conn, api, prof, boss, fake):
+    """Ревью M2: новая вакансия портала связывается с вакансией hh, которая была у закрытой (или отменённой):
+    связь переходит, у закрытой снимается с записью в audit_log; в списке hh такая вакансия не занята."""
+    c, h, uid = api("recruiter")
+    old = new_vacancy(c, h, prof, boss, "Схемотехник, 2025")
+    assert link(c, h, old).status_code == 200
+    assert c.post(f"/api/vacancy/{old}/close", json={"comment": "закрыта", "keep_sourcing": True},
+                  headers=h).status_code == 200
+    assert active_links(conn, old)[0]["hh_vacancy_id"] == "9101"   # закрытая держит связь: «Открыть заново» добирает
+    owner = {i["hh_id"]: i["linked_vacancy"] for i in c.get("/api/hh/vacancies").json()}["9101"]
+    assert owner == {"vacancy_id": old, "title": "Схемотехник, 2025", "closed": True}
+    new = new_vacancy(c, h, prof, boss, "Схемотехник, 2026")
+    r = link(c, h, new)
+    assert r.status_code == 200, r.text
+    assert active_links(conn, old) == [] and active_links(conn, new)[0]["hh_vacancy_id"] == "9101"
+    a = db.one(conn, """SELECT user_id, detail FROM audit_log WHERE object_type = 'vacancy' AND object_id = %s
+                        AND detail ? 'hh_unlink'""", (old,))
+    assert a == {"user_id": uid, "detail": {"hh_unlink": "9101", "to_vacancy_id": new}}
+    # отменённая тоже не держит
+    db.run(conn, "UPDATE vacancy SET state = 'cancelled' WHERE id = %s", (new,))
+    third = new_vacancy(c, h, prof, boss, "Схемотехник, 2027")
+    assert link(c, h, third).status_code == 200 and active_links(conn, new) == []
+    # открытая держит по-прежнему
+    fourth = new_vacancy(c, h, prof, boss, "Схемотехник, 2028")
+    assert link(c, h, fourth).json()["error"] == "hh_linked_elsewhere"
+
 def test_s01_relink_same_vacancy_replaces_link(conn, api, prof, boss, fake):
     c, h, _ = api("recruiter")
     vid = new_vacancy(c, h, prof, boss)

@@ -2,6 +2,8 @@
 
 Одна вакансия hh — не больше одной вакансии портала, у вакансии портала — одна действующая связь (EXCLUDE в
 014_hh_integration.sql). Отвязка не удаляет строку: отклики остаются. Связь и отвязка — в audit_log (`edit`).
+Закрытая или отменённая вакансия портала связь держит («Открыть заново» добирает отклики), но не мешает: новая
+вакансия, связанная с той же вакансией hh, забирает связь себе (ревью M2).
 Связь и приём отклика к hh не ходят: список активных вакансий и отклики передаёт вызывающий (hh.Api). К hh ходит только
 задача collect_hh_responses (ниже) — GET через hh.Api и общий шлюз ops.rate_gate.
 
@@ -57,7 +59,7 @@ def hh_vacancies(conn: psycopg.Connection, active: list[dict], visible) -> list[
     граница видимости: связанная с невидимой вакансией показывается занятой, без названия (AD-7)."""
     items = [_item(v) for v in active]
     linked = {r["hh_vacancy_id"]: r for r in rows(conn, """
-        SELECT l.hh_vacancy_id, v.id AS vacancy_id, v.title
+        SELECT l.hh_vacancy_id, v.id AS vacancy_id, v.title, v.state::text IN ('closed', 'cancelled') AS closed
         FROM ops.hh_vacancy_link l JOIN vacancy v ON v.id = l.vacancy_id
         WHERE l.unlinked_at IS NULL AND l.hh_vacancy_id = ANY(%s)""", ([i["hh_id"] for i in items],))}
     for i in items:
@@ -65,6 +67,8 @@ def hh_vacancies(conn: psycopg.Connection, active: list[dict], visible) -> list[
         i["linked_vacancy"] = None if not r else (
             {"vacancy_id": r["vacancy_id"], "title": r["title"]} if visible(r["vacancy_id"])
             else {"vacancy_id": None, "title": None})
+        if r and r["closed"]:
+            i["linked_vacancy"]["closed"] = True     # связь закрытой перейдёт к той, что свяжут (M2)
     return items
 
 
@@ -73,16 +77,20 @@ def _audit(conn, user_id: int, vacancy_id: int, detail: dict, now: datetime) -> 
                  VALUES (%s, 'edit', 'vacancy', %s, %s, %s)""", (user_id, vacancy_id, j(detail), now))
 
 
-def check_link(conn: psycopg.Connection, vacancy_id: int, hh_vacancy_id: str, visible) -> None:
-    """Проверки связи без запроса к hh: вакансия есть и видна, не закрыта, вакансия hh не занята другой."""
+def check_link(conn: psycopg.Connection, vacancy_id: int, hh_vacancy_id: str, visible) -> dict | None:
+    """Проверки связи без запроса к hh: вакансия есть и видна, не закрыта, вакансия hh не занята другой открытой.
+    Занята закрытой или отменённой — её связь {id, vacancy_id}, которую link() снимет."""
     v = one(conn, "SELECT id, state::text AS state FROM vacancy WHERE id = %s FOR UPDATE", (vacancy_id,))
     if not v or not visible(vacancy_id):
         raise NotFound
     if v["state"] in ("closed", "cancelled"):
         raise Refused(409, "vacancy_closed", "Вакансия закрыта — откройте её заново, чтобы связать с hh")
-    other = one(conn, """SELECT v.id, v.title FROM ops.hh_vacancy_link l JOIN vacancy v ON v.id = l.vacancy_id
+    other = one(conn, """SELECT v.id, v.title, v.state::text AS state, l.id AS link_id
+                         FROM ops.hh_vacancy_link l JOIN vacancy v ON v.id = l.vacancy_id
                          WHERE l.hh_vacancy_id = %s AND l.unlinked_at IS NULL AND l.vacancy_id <> %s""",
                 (hh_vacancy_id, vacancy_id))
+    if other and other["state"] in ("closed", "cancelled"):
+        return {"id": other["link_id"], "vacancy_id": other["id"]}
     if other:
         seen = visible(other["id"])
         raise Refused(409, "hh_linked_elsewhere",
@@ -93,8 +101,9 @@ def check_link(conn: psycopg.Connection, vacancy_id: int, hh_vacancy_id: str, vi
 
 def link(conn: psycopg.Connection, vacancy_id: int, hh_vacancy_id: str, active: list[dict], user_id: int,
          now: datetime, visible) -> dict:
-    """S1: связать вакансию портала с активной вакансией hh; прежняя связь этой вакансии снимается."""
-    check_link(conn, vacancy_id, hh_vacancy_id, visible)
+    """S1: связать вакансию портала с активной вакансией hh; прежняя связь этой вакансии снимается, как и связь
+    закрытой или отменённой вакансии с той же вакансией hh (M2)."""
+    taken = check_link(conn, vacancy_id, hh_vacancy_id, visible)
     found = next((_item(v) for v in active if str(v.get("id")) == hh_vacancy_id), None)
     if not found:
         raise Refused(422, "not_active", "Этой вакансии нет среди активных вакансий компании на hh")
@@ -106,6 +115,10 @@ def link(conn: psycopg.Connection, vacancy_id: int, hh_vacancy_id: str, active: 
         return {"hh_vacancy_id": hh_vacancy_id, "name": found["name"]}
     if cur:
         run(conn, "UPDATE ops.hh_vacancy_link SET unlinked_at = %s WHERE id = %s", (now, cur["id"]))
+    if taken:
+        run(conn, "UPDATE ops.hh_vacancy_link SET unlinked_at = %s WHERE id = %s AND unlinked_at IS NULL",
+            (now, taken["id"]))
+        _audit(conn, user_id, taken["vacancy_id"], {"hh_unlink": hh_vacancy_id, "to_vacancy_id": vacancy_id}, now)
     try:
         with conn.transaction():
             run(conn, """INSERT INTO ops.hh_vacancy_link (vacancy_id, hh_vacancy_id, hh_name, hh_area, linked_by,

@@ -45,16 +45,19 @@ const publishedText = (value) => {
 };
 
 /**
- * Строки списка вакансий hh: {id, title, meta, note, disabled, current}. Связанная с другой вакансией портала
- * недоступна («связана с «…»»), с этой — помечена; query — поиск по названию.
+ * Строки списка вакансий hh: {id, title, meta, note, disabled, current}. Связанная с другой открытой вакансией
+ * портала недоступна («связана с «…»»), с закрытой — доступна (связь перейдёт), с этой — помечена; query — поиск по названию.
  */
 export function hhRows(items, { vacancyId, query = "" } = {}) {
   const needle = norm(query).trim();
   return (items || []).filter((item) => !needle || norm(item.name).includes(needle)).map((item) => {
     const owner = item.linked_vacancy;
     const current = Boolean(owner) && owner.vacancy_id !== null && String(owner.vacancy_id) === String(vacancyId);
-    const elsewhere = Boolean(owner) && !current;
-    const note = current ? "связана с этой вакансией" : elsewhere ? (owner.title ? `связана с «${owner.title}»` : "связана с другой вакансией портала") : "";
+    const closed = Boolean(owner) && !current && owner.closed === true;   // ревью M2: закрытая связь не держит
+    const elsewhere = Boolean(owner) && !current && !closed;
+    const note = current ? "связана с этой вакансией"
+      : closed ? (owner.title ? `была у закрытой «${owner.title}» — связь перейдёт сюда` : "была у закрытой вакансии портала — связь перейдёт сюда")
+        : elsewhere ? (owner.title ? `связана с «${owner.title}»` : "связана с другой вакансией портала") : "";
     const parts = [item.area, publishedText(item.published_at),
       typeof item.responses === "number" ? `откликов ${item.responses}` : "", note].filter(Boolean);
     return { id: String(item.hh_id), title: item.name, meta: parts.join(" · "), note, disabled: elsewhere, current };
