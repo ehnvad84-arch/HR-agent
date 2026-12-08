@@ -17,6 +17,7 @@ from .db import j, one, rows, run, setting, val
 
 FIXED_ROWS = ("selected", "first_day")        # S5: «Отобранные резюме» и «Пришедшие в 1 день» не убираются
 OUTCOMES = ("passed", "failed", "refused")
+MARK_MANY_MAX = 200                           # hh-integration S3: людей в одном общем итоге (контракт API)
 
 # candidate.status — производный от отметок (для отката на v1.2.0, AD-8). Открытый этап — по строке отчёта;
 # «Интервью» — «Телефонное интервью», чтобы не приписывать непройденное (обратная карта ops.funnel_carry()
@@ -76,7 +77,7 @@ def library(conn: psycopg.Connection) -> dict:
             ORDER BY r.ord, NOT s.is_standard, s.title"""),
         "reasons": rows(conn, """SELECT code, title, outcome, only_row, needs_comment FROM ops.fail_reason
                                  ORDER BY ord"""),
-        "other_min": int(setting(conn, "stage_fail_other_min", 100)),   # порог «Другое» — окну, как в _reason
+        "other_min": int(setting(conn, "stage_fail_other_min", 1)),   # порог «Другое» — окну, как в _reason
     }
 
 
@@ -390,19 +391,20 @@ def enter(conn: psycopg.Connection, candidate_id: int, vacancy_id: int, user_id:
     return item["slot"]
 
 
-def _reason(conn, outcome: str, reason: str | None, comment: str | None, report_row: str) -> dict:
-    """S7: причина своего исхода и строки; «Другое» — с комментарием не короче stage_fail_other_min."""
+def _reason(conn, outcome: str, reason: str | None, comment: str | None, report_row: str | None) -> dict:
+    """S7: причина своего исхода и строки; «Другое» — с комментарием не короче stage_fail_other_min.
+    report_row None — проверка без строки (общая для нескольких людей, mark_many)."""
     if not reason:
         raise Invalid("причина обязательна")
     r = one(conn, "SELECT code, title, outcome, only_row, needs_comment FROM ops.fail_reason WHERE code = %s",
             (reason,))
     if not r or (r["outcome"] and r["outcome"] != outcome):
         raise Invalid("причина не подходит к исходу")
-    if r["only_row"] and r["only_row"] != report_row:
+    if r["only_row"] and report_row and r["only_row"] != report_row:
         title = val(conn, "SELECT title FROM ops.funnel_row WHERE code = %s", (r["only_row"],))
         raise Invalid(f"причина «{r['title']}» — только на этапе «{title}»")
     if r["needs_comment"]:
-        minimum = int(setting(conn, "stage_fail_other_min", 100))
+        minimum = int(setting(conn, "stage_fail_other_min", 1))
         if len((comment or "").strip()) < minimum:
             raise Invalid(f"комментарий к причине «{r['title']}» не короче {minimum} знаков")
     return r
@@ -480,6 +482,39 @@ def mark(conn: psycopg.Connection, candidate_id: int, vacancy_id: int, slot: int
         raise Invalid("дата встречи — на последнем этапе встречи нет")
     _status(conn, candidate_id, "hired", user_id, now, f"этап «{title}» пройден: вышел")
     return {"next_slot": None, "offer_close": not closed and _hired(conn, vacancy_id) >= v["headcount"]}
+
+
+def mark_many(conn: psycopg.Connection, vacancy_id: int, items: list[dict], outcome: str, user_id: int,
+              now: datetime, *, reason: str | None = None, comment: str | None = None) -> dict:
+    """hh-integration S3: один исход и одна причина сразу нескольким ({candidate_id, slot}, не больше
+    MARK_MANY_MAX). Общее — исход, причина, комментарий — проверяется до всех (ошибка — Invalid на весь запрос).
+    Каждый человек — stages.mark в своей точке сохранения: не сохранённый (этап уже другой, нет в воронке, причина
+    не к его этапу) уходит в failed с кодом и текстом, остальные сохраняются. На hh ничего не отправляется."""
+    if not 1 <= len(items) <= MARK_MANY_MAX:
+        raise Invalid(f"выберите от 1 до {MARK_MANY_MAX} человек")
+    if outcome not in OUTCOMES:
+        raise Invalid("исход этапа")
+    comment = (comment or "").strip() or None
+    if outcome != "passed":
+        _reason(conn, outcome, reason, comment, None)
+    if not val(conn, "SELECT 1 FROM vacancy WHERE id = %s", (vacancy_id,)):
+        raise NotFound
+    saved, failed, offer_close = [], [], False
+    for it in items:
+        cid = it["candidate_id"]
+        try:
+            with conn.transaction():
+                res = mark(conn, cid, vacancy_id, it["slot"], outcome, user_id, now, reason=reason, comment=comment)
+        except NotFound:
+            failed.append({"candidate_id": cid, "error": "not_found", "message": "человека нет в воронке вакансии"})
+        except Conflict as e:
+            failed.append({"candidate_id": cid, "error": e.code, "message": str(e)})
+        except Invalid as e:
+            failed.append({"candidate_id": cid, "error": "validation", "message": str(e)})
+        else:
+            saved.append(cid)
+            offer_close = offer_close or res["offer_close"]
+    return {"saved": saved, "failed": failed, "offer_close": offer_close}
 
 
 def _can_approve(conn, user_id: int) -> bool:

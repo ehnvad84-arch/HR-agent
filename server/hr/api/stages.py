@@ -28,6 +28,7 @@ Reader = Annotated[tuple[auth.User, scope.Scope], Depends(auth.require_scoped("b
 Editor = Annotated[tuple[auth.User, scope.Scope], Depends(auth.require_scoped("vacancy.edit"))]
 Approver = Annotated[tuple[auth.User, scope.Scope], Depends(auth.require_scoped("stage.approve"))]
 Taker = Annotated[auth.User, Depends(auth.require("person.take"))]
+ScopedTaker = Annotated[tuple[auth.User, scope.Scope], Depends(auth.require_scoped("person.take"))]
 VacancyEditor = Annotated[auth.User, Depends(auth.require("vacancy.edit"))]
 NOT_FOUND = HTTPException(404, {"error": "not_found", "message": "Не найдено"})
 # длина текстов: название этапа и подпись — строка в отчёте и на доске, комментарий — абзац; длиннее — 422
@@ -165,6 +166,31 @@ def mark(vacancy_id: int, candidate_id: int, body: MarkIn, user: Taker, conn_fac
         with conn_factory() as conn:
             return stages.mark(conn, candidate_id, vacancy_id, body.slot, body.outcome, user.id, clock.now(),
                                reason=body.reason, comment=body.comment, scheduled_at=body.scheduled_at)
+    return _errors(go)
+
+
+class MarkItemIn(BaseModel):
+    candidate_id: int
+    slot: int
+
+
+class MarksIn(BaseModel):
+    items: list[MarkItemIn]
+    outcome: str
+    reason: str | None = None
+    comment: Comment | None = None
+
+
+@router.post("/api/vacancy/{vacancy_id}/marks")
+def mark_many(vacancy_id: int, body: MarksIn, us: ScopedTaker, conn_factory: Conn, clock: Now):
+    """hh-integration S3: общий итог нескольким; вакансия вне скоупа — 404 (AD-7)."""
+    if not us[1].vacancy_ok(vacancy_id):
+        raise NOT_FOUND
+
+    def go():
+        with conn_factory() as conn:
+            return stages.mark_many(conn, vacancy_id, [i.model_dump() for i in body.items], body.outcome, us[0].id,
+                                    clock.now(), reason=body.reason, comment=body.comment)
     return _errors(go)
 
 

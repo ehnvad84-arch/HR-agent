@@ -472,3 +472,142 @@ def test_text_lengths_limited_422(conn, api, prof, boss):
         assert r.status_code == 422 and r.json()["error"] == "validation", (url, r.status_code)
     ok = head.post("/api/stages", json={"title": "э" * 80, "report_row": "meeting"}, headers=hh)
     assert ok.status_code == 200, "80 знаков — можно"
+
+
+# ------------------------------------------------------------ hh-integration T7: итог нескольким (S3), комментарий (S8)
+
+def marks(c, h, vid, people, **body):
+    return c.post(f"/api/vacancy/{vid}/marks", json={"items": people, **body}, headers=h)
+
+
+@pytest.fixture
+def hh_fake():
+    """Заглушка hh: разбор откликов к hh не обращается (S3, never.md) — ни одного запроса."""
+    from test_hh_client import FakeHH
+
+    from hr.deps import get_hh_http
+    f = FakeHH()
+    app.dependency_overrides[get_hh_http] = lambda: f.client()
+    return f
+
+
+def test_s3_mark_many_one_stale_others_saved(conn, api, prof, boss, clock, hh_fake):
+    """3 человека с одной причиной, один уже на другом этапе: 2 сохранены, 1 — в failed с причиной; к hh — ничего."""
+    r, h, uid = api("recruiter")
+    vid = new_vacancy(r, h, prof, boss)
+    a, b, moved = (taken(conn, clock, vid, uid) for _ in range(3))
+    assert mark(r, h, vid, moved, slot=1, outcome="passed").status_code == 200       # уже на 2-м этапе
+    people = [{"candidate_id": x, "slot": 1} for x in (a, b, moved)]
+    res = marks(r, h, vid, people, outcome="failed", reason="skills", comment="опыт не тот")
+    assert res.status_code == 200, res.text
+    out = res.json()
+    assert sorted(out["saved"]) == sorted([a, b])
+    assert [(f["candidate_id"], f["error"]) for f in out["failed"]] == [(moved, "stale")]
+    assert "этап" in out["failed"][0]["message"]
+    for x in (a, b):
+        row = db.one(conn, """SELECT outcome, reason, comment, decided_by FROM ops.candidate_stage
+                              WHERE candidate_id = %s AND vacancy_id = %s AND slot = 1""", (x, vid))
+        assert row == {"outcome": "failed", "reason": "skills", "comment": "опыт не тот", "decided_by": uid}
+        assert db.val(conn, "SELECT status::text FROM candidate WHERE id = %s", (x,)) == "rejected_by_us"
+    assert open_slot(conn, moved, vid) == 2
+    assert hh_fake.calls == []
+
+
+def test_s3_mark_many_passed_moves_each_forward(conn, api, prof, boss, clock, hh_fake):
+    r, h, uid = api("recruiter")
+    vid = new_vacancy(r, h, prof, boss)
+    people = [taken(conn, clock, vid, uid) for _ in range(2)]
+    res = marks(r, h, vid, [{"candidate_id": x, "slot": 1} for x in people], outcome="passed")
+    assert res.status_code == 200 and sorted(res.json()["saved"]) == sorted(people) and res.json()["failed"] == []
+    assert [open_slot(conn, x, vid) for x in people] == [2, 2]
+    assert hh_fake.calls == []
+
+
+def test_s3_mark_many_limits_and_common_errors_422(conn, api, prof, boss, clock):
+    r, h, uid = api("recruiter")
+    vid = new_vacancy(r, h, prof, boss)
+    cid = taken(conn, clock, vid, uid)
+    many = [{"candidate_id": cid, "slot": 1}] * 201
+    for people, body in ((many, {"outcome": "failed", "reason": "skills"}),
+                         ([], {"outcome": "failed", "reason": "skills"}),
+                         ([{"candidate_id": cid, "slot": 1}], {"outcome": "maybe"}),
+                         ([{"candidate_id": cid, "slot": 1}], {"outcome": "failed"}),
+                         ([{"candidate_id": cid, "slot": 1}], {"outcome": "refused", "reason": "other",
+                                                               "comment": " "}),
+                         ([{"candidate_id": cid, "slot": 1}], {"outcome": "failed", "reason": "skills",
+                                                               "comment": "к" * 2001})):
+        bad = marks(r, h, vid, people, **body)
+        assert bad.status_code == 422 and bad.json()["error"] == "validation", (len(people), body)
+    assert open_slot(conn, cid, vid) == 1
+    ok = marks(r, h, vid, [{"candidate_id": cid, "slot": 1}] * 200, outcome="failed", reason="skills")
+    assert ok.status_code == 200 and ok.json()["saved"] == [cid] and len(ok.json()["failed"]) == 199
+
+
+def test_s3_mark_many_rights_scope_csrf(conn, api, prof, boss, clock):
+    r, h, uid = api("recruiter")
+    vid = new_vacancy(r, h, prof, boss)
+    cid = taken(conn, clock, vid, uid)
+    people = [{"candidate_id": cid, "slot": 1}]
+    assert marks(r, {}, vid, people, outcome="passed").status_code == 403                  # без CSRF
+    assert marks(r, h, 999999, people, outcome="passed").status_code == 404
+    for role in ("hiring_manager", "director", "agent"):
+        c, ch, _ = api(role)
+        assert marks(c, ch, vid, people, outcome="passed").status_code == 403, role
+    # person.take без всей базы (сейчас такой роли нет): чужая вакансия — 404, как будто её нет (AD-7)
+    db.run(conn, "INSERT INTO role_permission (role, permission) VALUES ('hiring_manager', 'person.take')")
+    m, mh, mid = api("hiring_manager", login="rnd_head")
+    own_unit(conn, mid, prof["code"])
+    assert marks(m, mh, vid, people, outcome="passed").status_code == 404
+    assert open_slot(conn, cid, vid) == 1
+    found = {p for p, ms, calls in auth.api_routes(app) if "POST" in ms
+             and any(getattr(c, "permission", None) == "person.take" and getattr(c, "scoped", False) for c in calls)}
+    assert "/api/vacancy/{vacancy_id}/marks" in found
+    assert auth.routes_unscoped(app) == [] and auth.routes_without_permission(app) == []
+
+
+def test_s8_one_char_comment_everywhere_empty_422(conn, api, prof, boss, clock):
+    """S8: закрытие вакансии, «отложить», «не наш», «Другое» этапа — комментарий обязателен, любой длины."""
+    from factories import hh_item, source
+
+    from hr.normalize import normalize
+    from hr.pipeline import process
+    r, h, uid = api("recruiter")
+    vid = new_vacancy(r, h, prof, boss)
+    a, b = taken(conn, clock, vid, uid), taken(conn, clock, vid, uid)
+    for empty in ("", "  "):
+        bad = mark(r, h, vid, a, slot=1, outcome="refused", reason="other", comment=empty)
+        assert bad.status_code == 422, empty
+        assert marks(r, h, vid, [{"candidate_id": b, "slot": 1}], outcome="refused", reason="other",
+                     comment=empty).status_code == 422
+    assert mark(r, h, vid, a, slot=1, outcome="refused", reason="other", comment="х").status_code == 200
+    one_mark = marks(r, h, vid, [{"candidate_id": b, "slot": 1}], outcome="refused", reason="other", comment="х")
+    assert one_mark.status_code == 200 and one_mark.json()["saved"] == [b]
+
+    it = hh_item(last_name="Петров", first_name="Пётр")
+    pids = [process(conn, source(conn, "hh"), normalize("hh", it | {"id": f"res-{n}"}), it | {"id": f"res-{n}"},
+                    clock.now()).person_id for n in (1, 2)]
+    for kind, pid in zip(("postpone", "reject"), pids, strict=True):
+        empty = r.post("/api/decision", json={"person_id": pid, "kind": kind, "comment": " "}, headers=h)
+        assert empty.status_code == 422, kind
+        ok = r.post("/api/decision", json={"person_id": pid, "kind": kind, "comment": "х"}, headers=h)
+        assert ok.status_code == 200, (kind, ok.text)
+
+    assert r.post(f"/api/vacancy/{vid}/close", json={"comment": ""}, headers=h).status_code == 422
+    closed = r.post(f"/api/vacancy/{vid}/close", json={"comment": "х"}, headers=h)
+    assert closed.status_code == 200 and closed.json()["state"] == "closed"
+
+
+def test_s8_human_setting_kept_by_release_014(conn, conn_factory, api, prof, boss, monkeypatch, capsys):
+    """Правка порога человеком после выпуска не перетирается повтором умолчания 014 — и сервер берёт её."""
+    from hr import cli as hr_cli
+    monkeypatch.setattr(db, "tx", conn_factory)
+    r, h, uid = api("head_recruiter", login="admin")
+    for key, old in (("decision_comment_min", "200"), ("stage_fail_other_min", "100")):
+        assert hr_cli.main(["setting", "set", key, old, "--by", "admin"]) == 0
+        assert db.val(conn, "SELECT ops.change_default('014', %s, %s, '1')", (key, old)) is False
+        assert db.setting(conn, key) == int(old)
+    capsys.readouterr()
+    vid = new_vacancy(r, h, prof, boss)
+    short = r.post(f"/api/vacancy/{vid}/close", json={"comment": "х"}, headers=h)
+    assert short.status_code == 422 and "200" in short.json()["message"]
+    assert r.post(f"/api/vacancy/{vid}/close", json={"comment": CLOSE_200}, headers=h).status_code == 200

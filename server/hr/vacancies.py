@@ -127,7 +127,7 @@ def _vacancy(conn, vacancy_id: int) -> dict:
 
 
 def close(conn: psycopg.Connection, vacancy_id: int, comment: str, user_id: int, now: datetime) -> str:
-    minimum = int(setting(conn, "decision_comment_min", 200))
+    minimum = int(setting(conn, "decision_comment_min", 1))
     if len(comment.strip()) < minimum:
         raise Invalid(f"комментарий не короче {minimum} знаков")
     if _vacancy(conn, vacancy_id)["state"] == "closed":

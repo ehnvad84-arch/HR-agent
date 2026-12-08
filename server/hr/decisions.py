@@ -1,7 +1,7 @@
 """Решения человека по карточке (S11–S15). Всё — по нажатию человека, агент только готовит (never.md).
 
 «В работу» переводит человека в зону кандидата: основание обработки — резюме, открытое
-работодателям на hh (Решения), в decision_log не пишется (CHECK от 200 знаков, схема:850).
+работодателям на hh (Решения), в decision_log не пишется (CHECK непустого комментария, миграция 015).
 «Отложить» и «не наш» — с комментарием не короче decision_comment_min; проверку дублирует СУБД.
 """
 from __future__ import annotations
@@ -88,7 +88,7 @@ def take(conn: psycopg.Connection, person_id: int, user_id: int, now: datetime,
 def decide(conn: psycopg.Connection, person_id: int, kind: str, comment: str, user_id: int, now: datetime,
            role_profile_id: int | None = None) -> None:
     """S12: «отложить» или «не наш» с развёрнутым комментарием (S13)."""
-    minimum = int(setting(conn, "decision_comment_min", 200))
+    minimum = int(setting(conn, "decision_comment_min", 1))
     if len(comment.strip()) < minimum:
         raise TooShort(minimum)
     p = _person(conn, person_id)
