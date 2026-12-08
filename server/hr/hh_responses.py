@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -28,6 +29,7 @@ from .jobs import JobError, JobStats
 from .normalize import _dt, normalize
 
 HH_ID = re.compile(r"^[0-9]{1,20}$")
+log = logging.getLogger(__name__)
 
 
 class Refused(Exception):
@@ -304,18 +306,21 @@ def _mark(conn_factory: ConnFactory, link: dict, now: datetime, error: str | Non
 
 
 def _walk(conn_factory: ConnFactory, api: hh.Api, link: dict, now: datetime, pages_left: int, counts: dict,
-          stats: JobStats, overlap: timedelta = timedelta(0)) -> tuple[bool, datetime]:
-    """Все коллекции откликов вакансии, новые первыми, до страницы старше границы. (пройдено ли целиком, самый
-    новый принятый отклик). Граница — курсор минус перекрытие (отклик бывает виден в выдаче позже более нового;
-    уже принятые гасит ключ отклика), но не раньше linked_at: отклики до связи не берутся."""
+          stats: JobStats, overlap: timedelta = timedelta(0)) -> tuple[str, datetime]:
+    """Все коллекции откликов вакансии, новые первыми, до страницы старше границы. Итог: done — пройдено целиком,
+    limit — предел страниц, failed — не принят отклик; и самый новый принятый отклик. Граница — курсор минус
+    перекрытие (отклик бывает виден в выдаче позже более нового; уже принятые гасит ключ отклика), но не раньше
+    linked_at: отклики до связи не берутся. Ошибка приёма одного отклика — он пропущен (в журнал — id отклика и тип
+    ошибки, без ФИО), обход идёт дальше, но проход не целый: курсор стоит, следующий опрос попробует снова."""
     cursor = link["cursor_at"] or link["linked_at"]
     floor = max(cursor - overlap, link["linked_at"])
     newest = cursor
+    failed = False
     for col in api.negotiations(link["hh_vacancy_id"]).get("collections") or []:
         page = 0
         while col.get("url"):
             if pages_left <= 0:
-                return False, newest
+                return "limit", newest
             d = api.collection(col["url"], page)
             pages_left -= 1
             older = False
@@ -324,14 +329,23 @@ def _walk(conn_factory: ConnFactory, api: hh.Api, link: dict, now: datetime, pag
                 if created is not None and created < floor:
                     older = True
                     continue
-                with conn_factory() as conn:
-                    counts[accept(conn, link, it, _kind(col, it), now)] += 1
+                try:
+                    with conn_factory() as conn:
+                        counts[accept(conn, link, it, _kind(col, it), now)] += 1
+                except stages.Conflict:
+                    raise
+                except Exception as e:  # noqa: BLE001 — один отклик не останавливает опрос остальных
+                    log.warning("отклик hh %s не принят: %s", it.get("id"), type(e).__name__)
+                    stats.errors += 1
+                    stats.note = "часть откликов hh не принята — причина в журнале сервера, повтор следующим опросом"
+                    failed = True
+                    continue
                 stats.seen += 1
                 newest = max(newest, created or newest)
             page += 1
             if older or page >= int(d.get("pages") or 1):
                 break
-    return True, newest
+    return ("failed" if failed else "done"), newest
 
 
 def _poll(conn_factory: ConnFactory, api: hh.Api, link: dict, active: dict, max_pages: int, now: datetime,
@@ -346,7 +360,7 @@ def _poll(conn_factory: ConnFactory, api: hh.Api, link: dict, active: dict, max_
     if counter is not None and counter == link["seen_count"]:
         return _mark(conn_factory, link, now)
     try:
-        complete, newest = _walk(conn_factory, api, link, now, max_pages, counts, stats, overlap)
+        walked, newest = _walk(conn_factory, api, link, now, max_pages, counts, stats, overlap)
     except httpx.HTTPStatusError as e:   # 5xx — после повторов hh.Api; 404 — вакансию на hh убрали в архив
         stats.skipped += 1
         return _mark(conn_factory, link, now, ARCHIVED if e.response.status_code == 404
@@ -356,8 +370,9 @@ def _poll(conn_factory: ConnFactory, api: hh.Api, link: dict, active: dict, max_
         return _mark(conn_factory, link, now, hh.REFUSALS["hh_unavailable"])
     except stages.Conflict:   # вакансию закрыли или поставили на паузу во время опроса
         return _mark(conn_factory, link, now)
-    if not complete:
+    if walked == "limit":
         stats.note = f"предел {max_pages} страниц откликов вакансии за опрос — остальное следующим опросом"
+    if walked != "done":
         return _mark(conn_factory, link, now)
     _mark(conn_factory, link, now, cursor=newest, seen=counter, full=True)
 

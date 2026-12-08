@@ -865,3 +865,33 @@ def test_s02_task_registered_with_timer_schedule_and_title():
     assert load_check.TITLES["collect_hh_responses"] == "Отклики hh"
     assert load_check.SCHEDULE["collect_hh_responses"] == ({0, 1, 2, 3, 4}, 8, 0)
     assert "collect_hh_responses" not in load_check.LOADS
+
+
+def test_s04_one_bad_response_skipped_run_continues(conn, conn_factory, s5, prof, boss, rclock, monkeypatch, caplog):
+    """Ревью m2: неожиданная ошибка при приёме одного отклика — отклик пропущен, причина в журнале сервера (id
+    отклика и тип ошибки, без ФИО), остальные отклики и вакансии приняты; курсор этой связи не сдвигается —
+    следующий опрос попробует отклик снова."""
+    caplog.set_level("WARNING")
+    lid2 = second_link(conn, s5, prof, boss)
+    f = RespFake(counters={"9101": 2, "9102": 1},
+                 cols={("9101", "response"): [[resp(1, T0 - timedelta(hours=1)), resp(3, T0 - timedelta(hours=2))]],
+                       ("9102", "response"): [[resp(2, T0 - timedelta(hours=1))]]})
+    real = hh_responses.accept
+
+    def accept(conn, link, item, kind, now, full=None):
+        if item["id"] == "n1":
+            raise KeyError("Тестовый")      # форма резюме, которой нормализация не ждёт
+        return real(conn, link, item, kind, now, full)
+
+    monkeypatch.setattr(hh_responses, "accept", accept)
+    res = collect(conn_factory, f, rclock)
+    assert res.ok, res.error
+    assert res.stats.extra["new"] == 2 and res.stats.errors == 1 and "не принят" in res.stats.note
+    assert {r["negotiation_id"] for r in db.rows(conn, "SELECT negotiation_id FROM ops.hh_response")} == {"n2", "n3"}
+    assert link_row(conn, s5["link"]["id"])["cursor_at"] is None and link_row(conn, lid2)["cursor_at"] is not None
+    assert "n1" in caplog.text and "KeyError" in caplog.text and "Тестовый" not in caplog.text
+    monkeypatch.setattr(hh_responses, "accept", real)
+    rclock.advance(31 * 60)
+    res = collect(conn_factory, f, rclock)
+    assert res.ok and res.stats.extra["new"] == 1
+    assert link_row(conn, s5["link"]["id"])["cursor_at"] == T0 - timedelta(hours=1)
