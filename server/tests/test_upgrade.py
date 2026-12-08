@@ -1,4 +1,4 @@
-"""one-step-upgrade S1, S2, S5, S9, S10: scripts/upgrade.sh на временном репозитории с тегами v1.0.0…v1.4.1.
+"""one-step-upgrade S1, S2, S4, S5, S9, S10: scripts/upgrade.sh на временном репозитории с тегами v1.0.0…v1.4.1.
 
 Система не меняется: docker, systemctl, curl (кроме file://), trivy, tmux, ss и sudo — подменённые первыми в PATH,
 HOME — временный; hr.cli — подменённый python; update.sh в тегах — заглушка с заданным выходом. Каждый вызов
@@ -6,6 +6,7 @@ HOME — временный; hr.cli — подменённый python; update.sh
 import fcntl
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -50,10 +51,14 @@ FAKES = {
 case " $* " in
   *" is-enabled "*) [[ " ${ENABLED:-} " == *" $unit "* ]] && { echo enabled; exit 0; }; echo disabled; exit 1 ;;
 esac""",
+    # служба векторов отвечает: TEI_UP или контейнер «запущен» подменой docker (файл $CALLS.tei), если не TEI_SILENT
     "curl": """for a in "$@"; do case "$a" in file://*) exec {real} "$@" ;; esac; done
+up="${{TEI_UP:-}}"
+[ -e "$CALLS.tei" ] && [ -z "${{TEI_SILENT:-}}" ] && up=1
 case " $* " in
-  *"/embeddings "*) [ -n "${{TEI_UP:-}}" ] || exit 7
+  *"/embeddings "*) [ -n "$up" ] || exit 7
                     echo '{{"object":"list","data":[{{"object":"embedding","embedding":[0.1],"index":0}}]}}' ;;
+  *"/health "*) [ -n "$up" ] || exit 7 ;;
   *) exit 7 ;;
 esac""",
     "tmux": """[ "${1:-}" = new ] || exit 0
@@ -64,9 +69,19 @@ done
 export TMUX=fake
 exec "$@"
 """,
-    "docker": "exit 0",
-    "trivy": "exit 0",
-    "ss": "exit 0",
+    # docker: info — только с DOCKER_OK; inspect — состояние DOCKER_STATE; run/start «запускают» службу
+    "docker": """case "${1:-}" in
+  info) [ -n "${DOCKER_OK:-}" ] || { echo "permission denied" >&2; exit 1; } ;;
+  inspect) [ -n "${DOCKER_STATE:-}" ] || exit 1; echo "$DOCKER_STATE" ;;
+  pull) [ -z "${DOCKER_PULL_FAIL:-}" ] || exit 1 ;;
+  run) echo 0123abcd; touch "$CALLS.tei" ;;
+  start) touch "$CALLS.tei" ;;
+  port) echo "${DOCKER_PORT:-80/tcp -> 127.0.0.1:8081}" ;;
+  rm|stop) rm -f "$CALLS.tei" ;;
+esac""",
+    # trivy: «CRITICAL HIGH» — числа находок по шаблону upgrade.sh; TRIVY_RC — сбой (база уязвимостей)
+    "trivy": '[ "${TRIVY_RC:-0}" = 0 ] || exit "$TRIVY_RC"\necho "${TRIVY_CRIT:-0} ${TRIVY_HIGH:-0}"',
+    "ss": 'printf "%s\\n" "${SS_OUT:-State Recv-Q Send-Q Local Address:Port Peer Address:Port}"',
     "sudo": "exit 99",
 }
 CHANGING = ("update.sh", " enable ", "daemon-reload", "systemctl --user start", "docker pull", "docker run",
@@ -529,3 +544,212 @@ def test_s5_second_run_asks_nothing(up):
         assert name not in out, out
     assert "строки server/.env: уже сделано" in out
     assert _env(up) == first
+
+
+# --- S4: служба bge-m3. Docker и trivy — подмены; служба «отвечает», когда подменённый docker её запустил
+UPGRADE_SH = (SCRIPTS / "upgrade.sh").read_text(encoding="utf-8")
+TEI_IMAGE = "ghcr.io/huggingface/text-embeddings-inference"
+
+
+def _const(name):
+    m = re.search(rf"^{name}=(\S+)", UPGRADE_SH, re.M)
+    assert m, f"нет константы {name}"
+    return m.group(1)
+
+
+def _docker(up):
+    return [line for line in _calls(up).splitlines() if line.startswith("docker ")]
+
+
+def _path_without(up, tmp_path, name):
+    """PATH: подмены без name и ссылки на системные команды, кроме name."""
+    (up.fake / name).unlink()
+    sysbin = tmp_path / f"sysbin-{name}"
+    sysbin.mkdir()
+    for d in os.environ["PATH"].split(":"):
+        if not os.path.isdir(d):
+            continue
+        for n in os.listdir(d):
+            if n != name and not os.path.lexists(sysbin / n) and not (up.fake / n).exists():
+                (sysbin / n).symlink_to(os.path.join(d, n))
+    return f"{up.fake}:{sysbin}"
+
+
+def _conf_add(up, text):
+    with up.conf.open("a", encoding="utf-8") as f:
+        f.write(text)
+
+
+def test_s4_constants_format():
+    assert _const("TEI_IMAGE") == TEI_IMAGE
+    assert re.fullmatch(r"cpu-1\.\d+(\.\d+)?", _const("TEI_TAG"))
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", _const("TEI_DIGEST"))
+    assert re.fullmatch(r"[0-9a-f]{40}", _const("BGE_REVISION"))
+
+
+def test_s4_conf_example_tei_commented():
+    text = (SCRIPTS.parent / "update.conf.example").read_text(encoding="utf-8")
+    for name in ("TEI_PORT", "TEI_DATA", "TEI_CPUS", "TEI_WAIT_MIN"):
+        assert re.search(rf"^# {name}=", text, re.M), name
+        assert not re.search(rf"^\s*{name}=", text, re.M), f"{name} — только закомментированным"
+
+
+def test_s4_service_answers_no_docker(up):
+    code, out = up("--yes", TEI_UP="1", DOCKER_OK="1")
+    assert "служба bge-m3 (поиск по смыслу): уже сделано" in out, out
+    assert _docker(up) == [] and "trivy" not in _calls(up)
+
+
+def test_s4_pull_and_run_by_digest_localhost_only(up):
+    digest, rev = _const("TEI_DIGEST"), _const("BGE_REVISION")
+    code, out = up("--yes", DOCKER_OK="1")
+    assert code == 3, out
+    docker = _docker(up)
+    assert f"docker pull {TEI_IMAGE}@{digest}" in docker
+    run = [line for line in docker if line.startswith("docker run ")]
+    assert len(run) == 1, docker
+    home = up.root.parent / "home"
+    for part in ("-d --name ruware-bge-m3 --restart unless-stopped", "-p 127.0.0.1:8081:80",
+                 f"-v {home}/ruware-bge-m3:/data", "--cpus ",
+                 f"{TEI_IMAGE}@{digest} --model-id BAAI/bge-m3 --revision {rev}"):
+        assert part in run[0], run[0]
+    assert (home / "ruware-bge-m3").is_dir()
+    for line in docker:
+        if line.startswith(("docker pull", "docker run")):
+            assert f"@{digest}" in line and ":cpu-" not in line, line
+    assert "docker port ruware-bge-m3" in docker
+    assert "sudo" not in _calls(up)
+    report = _report(up)
+    done = report.split("уже сделано:")[0]
+    assert "служба bge-m3" in done and digest in done and rev in done
+    assert "CRITICAL нет" in report.split("осталось руками")[0]
+    assert "руками 7.1" not in report and "руками 7.2" not in report
+
+
+def test_s4_conf_overrides_port_data_cpus(up, tmp_path):
+    _conf_add(up, f'TEI_PORT=8099\nTEI_DATA="{tmp_path}/bge"\nTEI_CPUS=3\n')
+    code, out = up("--yes", DOCKER_OK="1", DOCKER_PORT="80/tcp -> 127.0.0.1:8099")
+    run = [line for line in _docker(up) if line.startswith("docker run ")]
+    assert len(run) == 1, out
+    assert "-p 127.0.0.1:8099:80" in run[0] and f"-v {tmp_path}/bge:/data" in run[0] and "--cpus 3 " in run[0]
+    assert "127.0.0.1:8099/health" in _calls(up)
+
+
+@pytest.mark.parametrize("bad", ["TEI_WAIT_MIN=час", "TEI_CPUS=все", "TEI_DATA=bge"])
+def test_s4_conf_bad_value_exit_2(up, bad):
+    _conf_add(up, bad + "\n")
+    code, out = up("--yes")
+    assert code == 2 and bad.split("=")[0] in out, out
+
+
+@pytest.mark.parametrize("how", ["no_docker", "info_fails"])
+def test_s4_no_docker_manual_and_continues(up, tmp_path, how):
+    path = _path_without(up, tmp_path, "docker") if how == "no_docker" else None
+    code, out = _pty(up, ["--yes"], [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", ""), ("LLM_MODEL [", "")],
+                     path=path, TMUX="уже внутри")
+    assert code == 3, out
+    report = _report(up)
+    assert "руками 7.1: служба bge-m3" in report and "Docker" in report
+    assert "EMBED_BASE_URL [" not in out and "EMBED_MODEL [" not in out
+    assert "LLM_MODEL='t-lite:2.1'" in _env(up), "шаги после службы идут дальше"
+    assert not any(c in line for line in _calls(up).splitlines() for c in ("docker pull", "docker run"))
+    assert "sudo" not in _calls(up)
+
+
+def test_s4_pull_retried_once_then_manual(up):
+    code, out = up("--yes", DOCKER_OK="1", DOCKER_PULL_FAIL="1")
+    assert code == 3, out
+    assert len([line for line in _docker(up) if line.startswith("docker pull")]) == 2
+    assert not [line for line in _docker(up) if line.startswith("docker run")]
+    assert "руками 7.1" in _report(up)
+
+
+def test_s4_critical_with_yes_not_started(up):
+    code, out = up("--yes", DOCKER_OK="1", TRIVY_CRIT="2", TRIVY_HIGH="5")
+    assert code == 3, out
+    assert "trivy image" in _calls(up)
+    assert not [line for line in _docker(up) if line.startswith("docker run")]
+    report = _report(up)
+    assert "руками 7.2: образ bge-m3: CRITICAL 2" in report
+    assert "Запустить всё равно?" not in out
+
+
+def test_s4_critical_answer_no_not_started(up):
+    code, out = _pty(up, [], [("Начать?", "д"), ("Запустить всё равно? [д/Н]", "н"), ("LLM_BASE_URL [", ""),
+                              ("LLM_API_KEY (секрет", ""), ("LLM_MODEL [", "")],
+                     TMUX="уже внутри", DOCKER_OK="1", TRIVY_CRIT="1")
+    assert code == 3, out
+    assert "CRITICAL: 1" in out
+    assert not [line for line in _docker(up) if line.startswith("docker run")]
+    assert "руками 7.2: образ bge-m3: CRITICAL 1" in _report(up)
+    assert "EMBED_BASE_URL [" not in out
+
+
+def test_s4_critical_answer_yes_started_risk_in_report(up):
+    code, out = _pty(up, [], [("Начать?", "д"), ("Запустить всё равно? [д/Н]", "д"), ("LLM_BASE_URL [", ""),
+                              ("LLM_API_KEY (секрет", ""), ("LLM_MODEL [", ""), ("EMBED_BASE_URL [", ""),
+                              ("EMBED_MODEL [", "")],
+                     TMUX="уже внутри", DOCKER_OK="1", TRIVY_CRIT="1")
+    assert len([line for line in _docker(up) if line.startswith("docker run")]) == 1, out
+    report = _report(up)
+    assert "CRITICAL 1 — запуск принят админом" in report
+    assert "EMBED_BASE_URL='http://127.0.0.1:8081/v1'" in _env(up)
+
+
+def test_s4_high_only_started_check_in_report(up):
+    code, out = up("--yes", DOCKER_OK="1", TRIVY_HIGH="7")
+    assert len([line for line in _docker(up) if line.startswith("docker run")]) == 1, out
+    report = _report(up)
+    checked = report.split("проверено:")[1].split("осталось руками")[0]
+    assert "HIGH 7 — проверить" in checked
+    assert "руками 7.2" not in report
+
+
+@pytest.mark.parametrize("how", ["no_trivy", "trivy_fails"])
+def test_s4_trivy_unavailable_started_manual_72(up, tmp_path, how):
+    if how == "no_trivy":
+        code, out = _pty(up, ["--yes"], [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", ""), ("LLM_MODEL [", ""),
+                                         ("EMBED_BASE_URL [", ""), ("EMBED_MODEL [", "")],
+                         path=_path_without(up, tmp_path, "trivy"), TMUX="уже внутри", DOCKER_OK="1")
+    else:
+        code, out = up("--yes", DOCKER_OK="1", TRIVY_RC="1")
+    assert len([line for line in _docker(up) if line.startswith("docker run")]) == 1, out
+    assert "руками 7.2: проверка образа bge-m3" in _report(up)
+
+
+def test_s4_port_not_only_localhost_removed(up):
+    code, out = _pty(up, ["--yes"], [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", ""), ("LLM_MODEL [", "")],
+                     TMUX="уже внутри", DOCKER_OK="1",
+                     DOCKER_PORT="80/tcp -> 0.0.0.0:8081\n80/tcp -> [::]:8081")
+    assert code == 3, out
+    assert "docker rm -f ruware-bge-m3" in _docker(up)
+    assert "руками 7.1: служба bge-m3 открыта не только на 127.0.0.1" in _report(up)
+    assert "EMBED_BASE_URL" not in _env(up)
+
+
+def test_s4_health_silent_manual_embed_not_written(up):
+    _conf_add(up, "TEI_WAIT_MIN=0\n")
+    code, out = _pty(up, ["--yes"], [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", ""), ("LLM_MODEL [", "")],
+                     TMUX="уже внутри", DOCKER_OK="1", TEI_SILENT="1")
+    assert code == 3, out
+    assert "/health" in _calls(up)
+    report = _report(up)
+    assert "руками 7.1: служба bge-m3 не ответила за 0 мин" in report and "docker logs ruware-bge-m3" in report
+    assert "EMBED_BASE_URL [" not in out and "EMBED_BASE_URL" not in _env(up)
+
+
+@pytest.mark.parametrize("state", ["exited", "created"])
+def test_s4_stopped_container_started_without_pull(up, state):
+    code, out = up("--yes", DOCKER_OK="1", DOCKER_STATE=state)
+    docker = _docker(up)
+    assert "docker start ruware-bge-m3" in docker, out
+    assert not [line for line in docker if line.startswith(("docker pull", "docker run", "docker rm"))]
+    assert "trivy" not in _calls(up)
+    assert "служба bge-m3" in _report(up).split("уже сделано:")[0]
+
+
+def test_s4_port_busy_by_other(up):
+    code, out = up("--yes", DOCKER_OK="1", SS_OUT="LISTEN 0 4096 127.0.0.1:8081 0.0.0.0:*")
+    assert code == 3, out
+    assert not [line for line in _docker(up) if line.startswith(("docker pull", "docker run"))]
+    assert "руками 7.1: порт 8081 занят" in _report(up)

@@ -7,11 +7,12 @@
 <!-- Перезаписывается в конце каждой сессии и итерации. Здесь всё, что нужно следующей сессии с чистым контекстом. -->
 
 - Этап: 2 — разработка (Гейт 1 пройден 2026-12-08: выбор человека «один скрипт», работа автономно до выпуска v1.4.1; plan-reviewer — approve, 16 замечаний внесены)
-- Последнее сделанное: T3 — шаг `env` в `upgrade.sh` (`do_env`: имена из `.env.example` цели, подсказка, `ENV_DEFAULTS`,
-  секреты `read -s`, проверка значений, атомарная дозапись `env_append`); флаг `ENV_CHANGED` — для T5 (перезапуск,
-  если `update.sh` ответил «уже установлена», а `.env` менялся)
-- Следующий шаг: T4 — шаг `tei`: заменить в `do_step` заглушку для `tei` (сейчас — «руками 7.1»); `EMBED_*` уже не
-  спрашиваются, пока служба не отвечает (`do_env`), — T4 это только проверяет
+- Последнее сделанное: T4 — шаг `tei` в `upgrade.sh` (`do_tei`, `tei_trivy`, `tei_port_ok`, `tei_wait`; константы
+  `TEI_IMAGE`/`TEI_TAG`/`TEI_DIGEST`/`BGE_REVISION`/`TEI_NAME` сразу после чтения `update.conf`); итог trivy — в
+  `TEI_TRIVY` (для `job-record` в T6); флаг `ENV_CHANGED` (T3) — для T5
+- Следующий шаг: T5 — шаг `update` и шаги после: заменить в `do_step` заглушки `update`, `timer_*`, `timers_conf`,
+  `rescore_all`. Для T6: digest отвечающей службы из `docker inspect` T4 не берёт (критерий «служба отвечает — ни
+  одного вызова docker»); в `job-record` — константа `TEI_DIGEST` и `TEI_TRIVY`
 - Устройство `upgrade.sh` для следующих задач: действия шагов — `do_step` (`case` по имени шага); строка `STEPS` — `шаг|с версии|раздел|что`; проверка «уже сделано» —
   `status_<шаг>` (таймеры — `status_timer <job>`, юниты в `TIMER_UNIT`), ставит `ST` = done/need/manual/after и
   `ST_NOTE`; статус проверяется заново прямо перед шагом; отчёт — массивы `DONE`/`ALREADY`/`CHECKED`/`MANUAL`
@@ -71,3 +72,28 @@
   tests/test_upgrade.py -k "s5 or yes_tmux"` — 12 failed, 1 passed. Доказательство: `pytest tests/test_upgrade.py` —
   36 passed; полный `pytest` — 1034 passed in 221.05s; JS — pass 539, fail 0; `ruff check .` — All checks passed!;
   `bash -n scripts/upgrade.sh` — ок
+- 2026-12-08 · T4 · константы выпуска (сеть, без docker, 2026-12-08): `TEI_TAG=cpu-1.9.4` — выпуск TEI v1.9.4 от
+  2026-09-15T09:28Z (api.github.com/repos/huggingface/text-embeddings-inference/releases; v1.10.0 от 2026-11-25 —
+  13 дней, моложе двух недель; v1.10.1 — 2026-12-02); `TEI_DIGEST=sha256:2538ea1c9640d3763b15af668039d24172d063b42337b0c27796fc2be180c78d`
+  — заголовок `Docker-Content-Digest` манифеста `cpu-1.9.4` в ghcr.io (анонимный токен `ghcr.io/token`, Accept — OCI
+  index/manifest list); тот же digest у `cpu-1.9`; это OCI index (linux/amd64 + attestation), sha256 тела совпал с
+  заголовком; `BGE_REVISION=5617a9f61b028005a4858fdac845db406aefb181` — поле `sha` huggingface.co/api/models/BAAI/bge-m3
+  (lastModified 2024-07-03). Шаг `tei` в `server/scripts/upgrade.sh`: `do_tei` — `docker info` без sudo (нет Docker
+  или прав — «руками 7.1», дальше), `docker inspect` состояния `ruware-bge-m3` (есть, не `running` — `docker start`
+  без `pull` и trivy), порт занят чужим по `ss -ltn` — «руками 7.1», `pull` по digest с одним повтором, `tei_trivy`,
+  `mkdir -p TEI_DATA`, `run` по спеке (`-p 127.0.0.1:PORT:80`, `--cpus`, `--revision`), `docker port` не только
+  127.0.0.1 — `rm -f` (свой) или `stop` (прежний), `/health` раз в 10 с до `TEI_WAIT_MIN`, проба `/embeddings`;
+  `update.conf`: `TEI_WAIT_MIN`/`TEI_CPUS`/`TEI_DATA` с проверкой (иначе выход 2), умолчания по спеке;
+  `update.conf.example` — раздел bge-m3 с четырьмя закомментированными строками. 22 теста `test_s4_*`; подмены
+  docker/trivy/ss/curl `/health` в `FAKES` (служба «запущена» — файл `$CALLS.tei`) · коммит «T4: шаг tei…» ·
+  отклонения/допущения: trivy — один прогон `--severity CRITICAL,HIGH --format template` (шаблон считает CRITICAL и
+  HIGH, по документации trivy, Context7) без `--exit-code 1`: иначе находки и сбой базы trivy не различить (оба —
+  выход 1); у отвечающей службы `docker inspect` не вызывается (критерий плана сильнее строки спеки «в отчёт — её
+  digest»); HIGH — в «проверено» со словом «проверить» (не в «осталось руками» — иначе выход 3 почти всегда);
+  принятый CRITICAL — в «проверено» «запуск принят админом (риск)»; `docker port` проверяется и у запущенного заново
+  прежнего контейнера (тот же риск AML.T0024), прежний не удаляется, а останавливается; настоящий trivy шаблон на
+  сервере разработки не прогонялся (trivy нет, систему не меняем) — проверка на пробной установке (Этап 4).
+  Красное: `pytest tests/test_upgrade.py` — 21 failed, 37 passed (`test_s4_service_answers_no_docker` зелёный сразу:
+  проверка «уже сделано» была с T2). Доказательство: `pytest tests/test_upgrade.py tests/test_update.py` — 84 passed;
+  полный `pytest` — 1056 passed in 220.00s; JS — pass 539, fail 0; `ruff check .` — All checks passed!; `bash -n
+  scripts/upgrade.sh` — ок

@@ -43,8 +43,27 @@ CONF="$ROOT/server/update.conf"
 for v in STOP_CMD START_CMD BACKUP_DIR; do
   [ -n "${!v:-}" ] || { echo "upgrade.sh: в $CONF не задан $v (раздел 2.6 ОБНОВЛЕНИЕ_портала.md)" >&2; exit 2; }
 done
+# Служба bge-m3 (S4): образ и ревизия весов — константы выпуска, update.conf их не переопределяет.
+# Выпуск TEI v1.9.4 от 2026-09-15 (последний CPU-выпуск не моложе двух недель на 2026-12-08, раздел 7.1);
+# digest — индекс образа (linux/amd64) из реестра ghcr.io, ревизия — коммит BAAI/bge-m3 на huggingface.co
+TEI_IMAGE=ghcr.io/huggingface/text-embeddings-inference
+TEI_TAG=cpu-1.9.4
+TEI_DIGEST=sha256:2538ea1c9640d3763b15af668039d24172d063b42337b0c27796fc2be180c78d
+BGE_REVISION=5617a9f61b028005a4858fdac845db406aefb181
+TEI_NAME=ruware-bge-m3
 TEI_PORT="${TEI_PORT:-8081}"
 [[ "$TEI_PORT" =~ ^[0-9]+$ ]] || { echo "upgrade.sh: TEI_PORT в $CONF — целое число" >&2; exit 2; }
+TEI_WAIT_MIN="${TEI_WAIT_MIN:-20}"
+[[ "$TEI_WAIT_MIN" =~ ^[0-9]+$ ]] || { echo "upgrade.sh: TEI_WAIT_MIN в $CONF — целое число минут" >&2; exit 2; }
+if [ -z "${TEI_CPUS:-}" ]; then
+  TEI_CPUS=$(( $(nproc 2>/dev/null || echo 3) - 2 ))
+  [ "$TEI_CPUS" -ge 1 ] || TEI_CPUS=1
+fi
+[[ "$TEI_CPUS" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "upgrade.sh: TEI_CPUS в $CONF — число ядер" >&2; exit 2; }
+if [ -z "${TEI_DATA:-}" ]; then
+  if [ -d /srv/bge-m3 ] && [ -w /srv/bge-m3 ]; then TEI_DATA=/srv/bge-m3; else TEI_DATA="$HOME/ruware-bge-m3"; fi
+fi
+[[ "$TEI_DATA" == /* ]] || { echo "upgrade.sh: TEI_DATA в $CONF — полный путь каталога" >&2; exit 2; }
 ENV_FILE="${RUWARE_ENV:-$ROOT/server/.env}"
 
 # Запись — до любых изменений (S9). Чего ещё нет, создаётся в ближайшем существующем каталоге
@@ -228,6 +247,99 @@ step_status() {
 DONE=(); ALREADY=(); CHECKED=(); MANUAL=()
 left() { MANUAL+=("руками $1: $2"); }
 
+# --- Шаг tei (S4): служба bge-m3 в Docker без sudo. Образ — только по digest выпуска, порт — только 127.0.0.1.
+# Отвечающую службу не трогаем (шаг тогда «уже сделано»); остановленный контейнер — docker start, без замены
+TEI_TRIVY="не проверялся"
+tei_trivy() {  # 0 — запускать, 1 — нет (CRITICAL без «д» человека)
+  local out rc=0 crit high img="$TEI_IMAGE@$TEI_DIGEST"
+  if ! command -v trivy >/dev/null; then
+    TEI_TRIVY="не проверен: trivy нет"
+    left 7.2 "проверка образа bge-m3: trivy нет — trivy image --severity CRITICAL,HIGH $img"; return 0
+  fi
+  # без --exit-code: находки — 0 с числами, ненулевой выход — сбой trivy (база уязвимостей, сеть)
+  out="$(trivy image -q --severity CRITICAL,HIGH --format template --template '{{- $c := 0 }}{{- $h := 0 }}
+{{- range . }}{{- range .Vulnerabilities }}{{- if eq .Severity "CRITICAL" }}{{- $c = add $c 1 }}{{- end }}
+{{- if eq .Severity "HIGH" }}{{- $h = add $h 1 }}{{- end }}{{- end }}{{- end }}{{ $c }} {{ $h }}' "$img" 8>&-)" || rc=$?
+  if [ "$rc" != 0 ] || ! [[ "$out" =~ ^([0-9]+)\ ([0-9]+)$ ]]; then
+    TEI_TRIVY="не проверен: ошибка trivy"
+    left 7.2 "проверка образа bge-m3: trivy не проверил (база уязвимостей?) — trivy image --severity CRITICAL,HIGH $img"
+    return 0
+  fi
+  crit="${BASH_REMATCH[1]}"; high="${BASH_REMATCH[2]}"
+  if [ "$crit" = 0 ]; then
+    CHECKED+=("образ bge-m3 (trivy): CRITICAL нет")
+  else
+    echo "trivy: в образе bge-m3 уязвимостей CRITICAL: $crit (список — trivy image --severity CRITICAL $img)"
+    if [ -z "$YES" ] && [ -t 0 ] && ask "Запустить всё равно? [д/Н]"; then
+      CHECKED+=("образ bge-m3 (trivy): CRITICAL $crit — запуск принят админом (риск)")
+    else
+      TEI_TRIVY="critical $crit, не запущен"
+      left 7.2 "образ bge-m3: CRITICAL $crit — служба не запущена, решите с разработчиком (trivy image --severity CRITICAL $img)"
+      return 1
+    fi
+  fi
+  [ "$high" = 0 ] || CHECKED+=("образ bge-m3 (trivy): HIGH $high — проверить: trivy image --severity HIGH $img")
+  TEI_TRIVY="critical $crit$([ "$crit" = 0 ] || echo ' принят'), high $high"
+}
+tei_port_ok() {  # docker port: опубликован и только на 127.0.0.1
+  local out
+  out="$(docker port "$TEI_NAME" 8>&- 2>/dev/null)" && [ -n "$out" ] || return 1
+  ! grep -qv -- '-> 127\.0\.0\.1:' <<<"$out"
+}
+tei_wait() {  # /health раз в 10 с до TEI_WAIT_MIN, затем проба /embeddings
+  local end=$(( $(date +%s) + TEI_WAIT_MIN * 60 ))
+  echo "Жду службу bge-m3 до $TEI_WAIT_MIN мин (первый запуск скачивает веса, около 2,3 ГБ)…"
+  until curl -sf -m 5 -o /dev/null "http://127.0.0.1:$TEI_PORT/health" 8>&-; do
+    [ "$(date +%s)" -lt "$end" ] || return 1
+    sleep 10
+  done
+  tei_up "http://127.0.0.1:$TEI_PORT/v1"
+}
+do_tei() {
+  local state created="" img="$TEI_IMAGE@$TEI_DIGEST"
+  if ! command -v docker >/dev/null || ! docker info >/dev/null 2>&1 8>&-; then
+    left 7.1 "служба bge-m3: Docker нет или нет прав (без sudo; пользователь в группе docker) — поиск по смыслу выключен до службы"
+    return
+  fi
+  state="$(docker inspect -f '{{.State.Status}}' "$TEI_NAME" 8>&- 2>/dev/null)" || state=""
+  if [ -n "$state" ]; then
+    if [ "$state" != running ] && ! docker start "$TEI_NAME" >/dev/null 8>&-; then
+      left 7.1 "служба bge-m3: контейнер $TEI_NAME ($state) не запускается — docker logs $TEI_NAME"; return
+    fi
+  else
+    if ss -ltn 8>&- 2>/dev/null | awk -v p="$TEI_PORT" '$4 ~ ("[:.]" p "$") {f = 1} END {exit !f}'; then
+      left 7.1 "порт $TEI_PORT занят другой программой — свободный порт в TEI_PORT update.conf"; return
+    fi
+    echo "Скачиваю образ $img ($TEI_TAG)…"
+    if ! docker pull "$img" >/dev/null 8>&- && ! docker pull "$img" >/dev/null 8>&-; then
+      left 7.1 "служба bge-m3: образ не скачан с ghcr.io — повторите upgrade.sh"; return
+    fi
+    tei_trivy || return 0
+    if ! mkdir -p "$TEI_DATA"; then left 7.1 "служба bge-m3: нет каталога весов $TEI_DATA (TEI_DATA в update.conf)"; return; fi
+    if ! docker run -d --name "$TEI_NAME" --restart unless-stopped -p "127.0.0.1:$TEI_PORT:80" -v "$TEI_DATA:/data" \
+        --cpus "$TEI_CPUS" "$img" --model-id BAAI/bge-m3 --revision "$BGE_REVISION" >/dev/null 8>&-; then
+      left 7.1 "служба bge-m3: docker run не прошёл"; return
+    fi
+    created=1
+  fi
+  if ! tei_port_ok; then
+    if [ -n "$created" ]; then docker rm -f "$TEI_NAME" >/dev/null 8>&- || true
+    else docker stop "$TEI_NAME" >/dev/null 8>&- || true
+    fi
+    left 7.1 "служба bge-m3 открыта не только на 127.0.0.1 — контейнер $([ -n "$created" ] && echo удалён || echo остановлен)"
+    return
+  fi
+  if ! tei_wait; then
+    left 7.1 "служба bge-m3 не ответила за $TEI_WAIT_MIN мин — docker logs $TEI_NAME; повторный upgrade.sh доведёт"
+    return
+  fi
+  if [ -n "$created" ]; then
+    DONE+=("служба bge-m3: $img ($TEI_TAG), веса BAAI/bge-m3 $BGE_REVISION, 127.0.0.1:$TEI_PORT")
+  else
+    DONE+=("служба bge-m3: контейнер $TEI_NAME запущен заново, 127.0.0.1:$TEI_PORT")
+  fi
+}
+
 # --- Шаг env (S5): недостающие имена из .env.example цели — вопросом по одному; значения только в файл,
 # на экран, в отчёт и в журнал не выводятся. Умолчания — раздел 7.3; EMBED_BASE_URL — у ответившей службы (S4)
 declare -A ENV_DEFAULTS=([EMBED_MODEL]=BAAI/bge-m3 [EMBED_TIMEOUT_S]=60 [LLM_BASE_URL]=http://10.20.10.6:11434/v1
@@ -308,6 +420,7 @@ do_env() {
 # Действия шагов. Пока шаг не умеет сам — «осталось руками» с разделом инструкции
 do_step() {  # $1 шаг, $2 раздел, $3 что
   case "$1" in
+    tei) do_tei ;;
     env) do_env ;;
     *) left "$2" "$3" ;;
   esac
