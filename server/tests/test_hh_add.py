@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import httpx
+import psycopg
 import pytest
 from factories import hh_item, profile, source, user
 from test_hh_client import FakeHH, hh_env, hh_error  # noqa: F401  (hh_env — autouse: ключи и токен hh на заглушке)
@@ -274,3 +275,96 @@ def test_s06_routes_have_permission_and_scope():
              if any(getattr(c, "permission", None) == "person.take" and getattr(c, "scoped", False) for c in calls)}
     assert want <= found
     assert auth.routes_unscoped(app) == [] and auth.routes_without_permission(app) == []
+
+
+# ------------------------------------------------------------------ Этап 3, review.md п. 10: два «Добавить» сразу
+
+@pytest.fixture
+def own_db():
+    """Отдельная временная база (имя тоже на _test): здесь нужны настоящие зафиксированные транзакции двух
+    соединений, а общая база теста живёт на откате."""
+    from urllib.parse import urlparse
+
+    from conftest import DSN
+    u = urlparse(DSN)
+    name = u.path.lstrip("/")
+    assert name.endswith("_test")
+    mine = f"{name[:-len('_test')]}_hhadd_test"
+    dsn = u._replace(path=f"/{mine}").geturl()
+    with psycopg.connect(DSN, autocommit=True) as c:
+        c.execute(f'DROP DATABASE IF EXISTS "{mine}" WITH (FORCE)')
+        c.execute(f'CREATE DATABASE "{mine}"')
+    try:
+        db.migrate(dsn)
+        yield dsn
+    finally:
+        with psycopg.connect(DSN, autocommit=True) as c:
+            c.execute(f'DROP DATABASE IF EXISTS "{mine}" WITH (FORCE)')
+
+
+def test_s06_two_simultaneous_adds_one_mark_second_409(own_db):
+    """Два рекрутера одновременно жмут «Добавить» одно резюме в одну вакансию: оба прошли проверку «уже в воронке»
+    и скачали резюме (каждый — единица предела), дальше настоящие транзакции. Итог — одна отметка на
+    «Отобранных», один кандидат; второй — 409 «уже в воронке», списание обоих — в журнале hh_add."""
+    import threading
+    from contextlib import contextmanager
+
+    from psycopg.rows import dict_row
+
+    from hr import hh, hh_add, jobs
+    from hr.clock import Clock
+    from hr.hh_responses import Refused
+    from hr.http import PageBudget, RateLimiter
+
+    @contextmanager
+    def factory():
+        with psycopg.connect(own_db, row_factory=dict_row) as c, c.transaction():
+            yield c
+
+    now = Clock().now()
+    with factory() as c:
+        prof = profile(c)
+        rec1, rec2 = user(c, "rec1", "recruiter"), user(c, "rec2", "recruiter")
+        boss = user(c, "boss", "hiring_manager")
+        vid = vacancies.create(c, prof["id"], "Схемотехник", rec1, hiring_manager_id=boss)
+        hh.store_tokens(c, {"access_token": "AT", "refresh_token": "RT", "expires_in": 30 * 86400}, "777", now)
+
+    both = threading.Barrier(2, timeout=20)
+
+    class Together(ResumeFake):
+        def __call__(self, req):
+            out = super().__call__(req)
+            if req.url.path.startswith("/resumes/"):
+                both.wait()            # оба скачали резюме, ни один ещё не записал
+            return out
+
+    fake = Together()
+    out: dict = {}
+
+    def press(uid):
+        api = hh.Api(factory, fake.client(), Clock(), RateLimiter(Clock()), PageBudget(100, jobs.JobStats()))
+        try:
+            out[uid] = hh_add.add(factory, api, RID, vid, uid, now, lambda _v: True)
+        except Refused as e:
+            out[uid] = (e.status, e.code)
+        except Exception as e:  # noqa: BLE001 — любое другое — провал теста, не зависание
+            out[uid] = type(e).__name__
+
+    threads = [threading.Thread(target=press, args=(uid,)) for uid in (rec1, rec2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert len(fake.hh_requests()) == 2, "оба нажатия должны дойти до скачивания резюме"
+    refused = [v for v in out.values() if isinstance(v, tuple)]
+    added = [v for v in out.values() if isinstance(v, dict)]
+    assert refused == [(409, "already_in_funnel")] and len(added) == 1, out
+    with factory() as c:
+        assert db.val(c, """SELECT count(*) FROM ops.candidate_stage WHERE vacancy_id = %s
+                            AND cancelled_at IS NULL""", (vid,)) == 1
+        assert db.val(c, "SELECT count(*) FROM candidate") == 1
+        assert db.val(c, "SELECT count(*) FROM person") == 1
+        log = db.rows(c, "SELECT detail FROM audit_log WHERE action = 'hh_add' ORDER BY id")
+        assert sorted((e["detail"]["result"], e["detail"]["charged"]) for e in log) == [
+            ("added", True), ("already_in_funnel", True)]
+        assert quota.used(c, quota.HH_FULL, now=now) == 2

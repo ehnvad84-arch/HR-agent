@@ -11,6 +11,8 @@ from pathlib import Path
 import httpx
 import pytest
 from factories import hh_item, profile, source, user, weak_item
+from test_embed import bge  # noqa: F401  (заглушка службы векторов)
+from test_explain import llm_env  # noqa: F401  (модель на заглушке)
 from test_hh_client import FakeHH, hh_env, hh_error  # noqa: F401  (hh_env — autouse: ключи и токен hh на заглушке)
 
 from hr import auth, db, hh, hh_responses, jobs, tasks
@@ -895,3 +897,89 @@ def test_s04_one_bad_response_skipped_run_continues(conn, conn_factory, s5, prof
     res = collect(conn_factory, f, rclock)
     assert res.ok and res.stats.extra["new"] == 1
     assert link_row(conn, s5["link"]["id"])["cursor_at"] == T0 - timedelta(hours=1)
+
+
+# ------------------------------------------------------------------ Этап 3, недостающие тесты из review.md (п. 3, 8, 9)
+
+def test_s02_200_responses_200_in_first_report_row(conn, conn_factory, s5, rclock):
+    """Пример спеки S2: 200 откликов на hh — 200 в первой строке отчёта вакансии («Отобранные резюме»). Полные
+    резюме не скачиваются (предел 0) — они не влияют на отчёт, а тест быстрее."""
+    from hr import funnel_report
+    db.run(conn, "UPDATE settings SET value = '0' WHERE key = 'hh_response_resume_per_day'")
+    items = [resp(n, T0 - timedelta(minutes=n)) for n in range(1, 201)]
+    f = RespFake(counters={"9101": 200}, cols={("9101", "response"): [items[i:i + 50] for i in range(0, 200, 50)]})
+    res = collect(conn_factory, f, rclock)
+    assert res.ok, res.error
+    assert res.stats.extra["new"] == 200
+    rep = funnel_report.vacancy_report(conn, s5["vid"], today=T0.date())
+    assert rep["rows"][0]["code"] == "selected" and rep["rows"][0]["entered"] == 200
+    assert rep["conversion"]["selected"] == 200
+
+
+class Page429(RespFake):
+    """hh отвечает 429 на 2-й странице коллекции откликов, пока fail_page задан."""
+
+    fail_page: str | None = "1"
+
+    def __call__(self, req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/negotiations/response" and req.url.params.get("page") == self.fail_page:
+            self.calls.append((req.method, req.url.path, dict(req.url.params)))
+            return hh_error(429, "too_many_requests")
+        return super().__call__(req)
+
+
+def test_s02_429_on_second_page_next_run_catches_up(conn, conn_factory, s5, rclock):
+    """Ревью п. 3: 429 посреди обхода коллекции — прогон пропущен («hh не отвечает»), принятое с 1-й страницы
+    остаётся, курсор и счётчик не сдвигаются; следующий прогон добирает 2-ю–4-ю страницы."""
+    hs = [T0 - timedelta(hours=n) for n in range(1, 5)]
+    f = Page429(counters={"9101": 4}, cols={("9101", "response"): [[resp(n, hs[n - 1])] for n in range(1, 5)]})
+    res = collect(conn_factory, f, rclock)
+    assert not res.ok and res.error == hh.REFUSALS["hh_unavailable"]
+    assert [r["negotiation_id"] for r in db.rows(conn, "SELECT negotiation_id FROM ops.hh_response")] == ["n1"]
+    row = link_row(conn, s5["link"]["id"])
+    assert (row["cursor_at"], row["seen_count"]) == (None, None)
+    assert row["poll_error"] == hh.REFUSALS["hh_unavailable"]
+    f.fail_page = None
+    rclock.advance(31 * 60)
+    res = collect(conn_factory, f, rclock)
+    assert res.ok, res.error
+    assert (res.stats.extra["new"], res.stats.extra["known"]) == (3, 1)
+    got = {r["negotiation_id"] for r in db.rows(conn, "SELECT negotiation_id FROM ops.hh_response")}
+    assert got == {"n1", "n2", "n3", "n4"}
+    row = link_row(conn, s5["link"]["id"])
+    assert (row["cursor_at"], row["seen_count"], row["poll_error"]) == (hs[0], 4, None)
+
+
+SECRETS = ("Тестовый", "Андрей", "Сергеевич", "900 000-00-00", "otklik@example.ru", "otklik_tg")
+
+
+def test_s02_response_fio_and_contacts_not_sent_to_model_or_embed(conn, conn_factory, s2, llm_env, bge):  # noqa: F811
+    """AML.T0057 на пути отклика: полное резюме откликнувшегося с ФИО, телефоном, почтой и ником (в полях и в
+    тексте «о себе») → в запросе объяснения балла к модели и в тексте для вектора их нет; профессиональное есть."""
+    from test_explain import FakeLLM
+
+    from hr import explain, search
+    full = hh_item(id="r-77", owner={"id": "own-77"}, about="Связь: +7 900 000-00-00, otklik@example.ru, @otklik_tg",
+                   contact=[{"type": {"id": "cell"}, "value": {"formatted": "+7 900 000-00-00"}},
+                            {"type": {"id": "email"}, "value": "otklik@example.ru"}])
+    item = negotiation("n77", rid="r-77", owner="own-77")
+    item["resume"] = {k: v for k, v in full.items() if k not in ("about", "contact")}
+    assert accept(conn, s2, item, full=full) == "new"
+    raw = json.dumps(db.val(conn, "SELECT raw FROM observation WHERE external_id = 'r-77'"), ensure_ascii=False)
+    assert "Тестовый" in raw and "otklik@example.ru" in raw        # AD-3: сырой ответ хранится как пришёл
+
+    llm = FakeLLM()
+    explain.explain_pending(conn_factory, http=llm.client())
+    assert llm.bodies, "объяснение моделью не запрошено — проверка ничего не проверяет"
+    sent = json.dumps(llm.bodies, ensure_ascii=False)
+    assert "Altium" in sent
+    for secret in SECRETS:
+        assert secret not in sent, secret
+
+    search.reembed(conn_factory, only_stale=True)
+    texts = [t for b in bge.bodies for t in (b["input"] if isinstance(b["input"], list) else [b["input"]])]
+    assert texts, "вектор не считался — проверка ничего не проверяет"
+    sent = json.dumps(texts, ensure_ascii=False)
+    assert "Altium" in sent
+    for secret in SECRETS:
+        assert secret not in sent, secret
