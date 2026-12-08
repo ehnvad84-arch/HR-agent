@@ -512,7 +512,7 @@ portal_up() {  # портал отвечает версией $1 за START_WAIT
   return 1
 }
 do_update() {
-  local rc last
+  local rc last gone="$TTY_GONE"
   UPDATE_OUT="$(mktemp "$BACKUP_DIR/.update-out.XXXXXX")"
   echo "== update.sh $LATEST"
   set +e
@@ -521,6 +521,8 @@ do_update() {
   set -e
   if [ "$rc" != 0 ]; then
     last="$(grep -v '^[[:space:]]*$' "$UPDATE_OUT" | tail -n 1 || true)"
+    # после обрыва SSH update.sh пишет вывод в свой журнал, а не сюда: последняя строка здесь — не причина
+    [ -n "$gone" ] || [ -z "$TTY_GONE" ] || last="обрыв SSH — обновление отменено, вывод update.sh после обрыва — $BACKUP_DIR/update.log"
     left 3 "update.sh не прошёл (выход $rc): ${last:-причина — в выводе update.sh ниже}; дальнейшие шаги не выполнялись —" \
       "разберите по выводу и запустите upgrade.sh снова"
     FAILED=1

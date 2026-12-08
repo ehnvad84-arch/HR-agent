@@ -1404,6 +1404,35 @@ def test_s10_killed_during_update_sh_rerun_finishes(up_real):
     assert "ruware-hh-responses.timer): включён" in done
 
 
+def test_s10_hangup_during_update_sh_without_tmux_cancels_rerun_finishes(up_real):
+    """m3: обрыв SSH (SIGHUP группе) во время update.sh без tmux — обновление отменено, прежняя версия, выход 1,
+    отчёт с причиной; повторный запуск доводит. Раздел 0.8 ОБНОВЛЕНИЕ_портала.md говорит так же."""
+    up = up_real
+    _sample(up)
+    (up.root / "server/.env").write_text(ENV_FULL, encoding="utf-8")
+    p = subprocess.Popen(["bash", str(SCRIPTS / "upgrade.sh"), "--yes"], cwd=up.root,
+                         env=up.env_of({"TEI_UP": "1", "MIGRATE_SLEEP": "30"}), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    _wait_for(lambda: "hr.cli migrate\n" in _calls(up), "миграция update.sh")
+    os.killpg(p.pid, signal.SIGHUP)
+    assert p.wait(timeout=60) == 1
+    assert up.head() == "v1.3.0" and os.readlink(up.root / "server/.venv") == ".venvs/v1.3.0"
+    report = _report(up)
+    assert "руками 3: update.sh не прошёл (выход 1): обрыв SSH — обновление отменено" in report, report
+    assert str(up.backup / "update.log") in report
+    assert "hr.cli run " not in _calls(up) and not (_units(up) / "ruware-reembed-night.timer").exists()
+    assert "обрыв SSH" in (up.backup / "upgrade.log").read_text(encoding="utf-8")
+
+    code, out = up("--yes", TEI_UP="1", JOB_DONE_RC="6")
+    assert code == 0, out
+    assert up.head() == "v1.4.1" and "код и база: v1.3.0 → v1.4.1" in _report(up)
+
+    manual = (SCRIPTS.parents[1] / "ОБНОВЛЕНИЕ_портала.md").read_text(encoding="utf-8")
+    s08 = " ".join(manual.split("### 0.8.", 1)[1].split("### 0.9.", 1)[0].split())
+    assert "обрыв отменяет обновление" in s08 and "кодом 1" in s08 and "запустите `upgrade.sh` ещё раз" in s08, s08
+    assert "Без tmux** — скрипт тоже доводит работу" not in s08
+
+
 def _changelog_manual():
     """Версии CHANGELOG.md после v1.1.0 с непустыми «Ручными шагами» (не «Нет.»)."""
     text = (SCRIPTS.parents[1] / "CHANGELOG.md").read_text(encoding="utf-8")
