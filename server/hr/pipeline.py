@@ -387,12 +387,18 @@ def passes_threshold(conn: psycopg.Connection, n: Norm, profiles: list[dict], pa
     """Лучший балл резюме, если он не ниже watch_threshold; иначе None (S12, S13).
     partial — выдача поиска без навыков: решаем, запрашивать ли полное резюме.
     vec — вектор полного резюме из «серой зоны» (S7): балл с близостью по смыслу."""
+    best = best_score(conn, n, profiles, partial, vec)
+    return best if best >= int(setting(conn, "watch_threshold", 60)) else None
+
+
+def best_score(conn: psycopg.Connection, n: Norm, profiles: list[dict], partial: bool = False,
+               vec: list[float] | None = None) -> int:
+    """Лучший балл резюме по профилям, без порога."""
     prm = params(conn)
     sem = Semantic.of(conn, [pr["id"] for pr in profiles], vec=vec) if vec is not None and not partial \
         else Semantic()
-    best = max((scoring.score(norm_person(n), scoring.Profile.from_row(pr), prm, partial=partial,
+    return max((scoring.score(norm_person(n), scoring.Profile.from_row(pr), prm, partial=partial,
                               **sem.kw(pr["id"])).score for pr in profiles), default=0)
-    return best if best >= int(setting(conn, "watch_threshold", 60)) else None
 
 
 def gray_zone(conn: psycopg.Connection, n: Norm, profiles: list[dict]) -> bool:
@@ -412,6 +418,29 @@ def card_for_observation(conn: psycopg.Connection, res: ProcessResult, source_co
     best = passes_threshold(conn, n, profiles, vec=vec) if profiles else None
     if best is None:
         return False
+    _stitch_or_create(conn, res, source_code, n, now, best)
+    return True
+
+
+def forced_card(conn: psycopg.Connection, res: ProcessResult, source_code: str, n: Norm, raw: dict,
+                now: datetime, profiles: list[dict], vec: list[float] | None = None) -> None:
+    """Наблюдение, которое обязано получить карточку (отклик hh): без порога. Тот же соискатель hh (owner.id) —
+    его человек; иначе обычная сшивка; иначе новая карточка."""
+    o = raw.get("owner")
+    owner = o.get("id") if isinstance(o, dict) else None
+    pid = val(conn, """SELECT person_id FROM observation
+                       WHERE (raw->'owner'->>'id') = %s AND person_id IS NOT NULL AND id <> %s
+                       ORDER BY last_seen DESC LIMIT 1""", (str(owner), res.observation_id)) if owner else None
+    if pid:
+        res.person_id = pid
+        attach(conn, pid, res.observation_id, n)
+        res.events = [("resume_updated", {"new_source": source_code, "same_owner": True})]
+        return
+    _stitch_or_create(conn, res, source_code, n, now, best_score(conn, n, profiles, vec=vec) if profiles else 0)
+
+
+def _stitch_or_create(conn: psycopg.Connection, res: ProcessResult, source_code: str, n: Norm, now: datetime,
+                      best: int) -> None:
     cands = stitch_candidates(conn, n, res.observation_id)
     auto = float(setting(conn, "merge_auto_similarity", 0.92))
     ask = float(setting(conn, "merge_ask_similarity", 0.6))
@@ -419,7 +448,7 @@ def card_for_observation(conn: psycopg.Connection, res: ProcessResult, source_co
         res.person_id = cands[0][0]
         attach(conn, res.person_id, res.observation_id, n)
         res.events = [("resume_updated", {"new_source": source_code, "similarity": cands[0][1]})]
-        return True
+        return
     res.person_id = create_person(conn, n, now)
     res.person_created = True
     run(conn, "UPDATE observation SET person_id = %s WHERE id = %s", (res.person_id, res.observation_id))
@@ -427,7 +456,6 @@ def card_for_observation(conn: psycopg.Connection, res: ProcessResult, source_co
     if cands and cands[0][1] >= ask:
         ask_merge(conn, res.person_id, *cands[0])
         res.merge_question = True
-    return True
 
 
 def _finish(conn: psycopg.Connection, res: ProcessResult, now: datetime, profiles: list[dict],
@@ -452,16 +480,19 @@ def _finish(conn: psycopg.Connection, res: ProcessResult, now: datetime, profile
 
 
 def process(conn: psycopg.Connection, source: dict, n: Norm, raw: dict, now: datetime,
-            vec: list[float] | None = None) -> ProcessResult:
+            vec: list[float] | None = None, force: bool = False) -> ProcessResult:
     """Приём одного резюме: от записи до оценок. Вызывается внутри транзакции резюме.
-    vec — вектор полного резюме hh из «серой зоны», посчитанный до транзакции (S7)."""
+    vec — вектор полного резюме hh из «серой зоны», посчитанный до транзакции (S7).
+    force — человек нужен при любом балле (отклик hh, hh-integration S2): res.person_id всегда есть."""
     obs = upsert_observation(conn, source, n, raw, now)
     res = ProcessResult(obs.id, obs.new, obs.changed, obs.person_id)
-    if not (obs.new or obs.changed or obs.was_gone):
+    if not (obs.new or obs.changed or obs.was_gone or (force and obs.person_id is None)):
         return res
     profiles = current_profiles(conn)
     if obs.person_id is None:
-        if not card_for_observation(conn, res, source["code"], n, now, profiles, vec):
+        if force:
+            forced_card(conn, res, source["code"], n, raw, now, profiles, vec)
+        elif not card_for_observation(conn, res, source["code"], n, now, profiles, vec):
             return res              # «увидел, но мимо»: наблюдение лежит до следующего изменения
     else:
         res.events = (events_from_diff(obs.diff, keyword_terms(profiles)) if obs.changed

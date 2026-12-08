@@ -362,10 +362,13 @@ def _put(conn, candidate_id: int, vacancy_id: int, item: dict, user_id: int, now
                (candidate_id, vacancy_id, item["slot"], item["stage_id"], item["report_row"], user_id, now))
 
 
-def enter(conn: psycopg.Connection, candidate_id: int, vacancy_id: int, user_id: int, now: datetime) -> int | None:
+def enter(conn: psycopg.Connection, candidate_id: int, vacancy_id: int, user_id: int, now: datetime, *,
+          origin: str | None = None, keep_status: bool = False) -> int | None:
     """S10: взятый в работу — на первый этап набора вакансии («Отобранные резюме»). Набора нет (вакансия v1.2.0) —
     стандартный v1 в той же транзакции. Новых людей берёт только открытая вакансия (на паузе и закрытая — нет).
-    Пара уже в воронке — ничего не меняется; возвращается slot открытого этапа (или None, если исход есть)."""
+    Пара уже в воронке — ничего не меняется; возвращается slot открытого этапа (или None, если исход есть).
+    origin — откуда пара (hh-integration: hh_response, hh_bookmark); keep_status — candidate.status не трогать
+    (кандидат уже на этапе другой вакансии)."""
     v = one(conn, "SELECT id, state FROM vacancy WHERE id = %s FOR UPDATE", (vacancy_id,))
     if not v or not val(conn, "SELECT 1 FROM candidate WHERE id = %s", (candidate_id,)):
         raise NotFound
@@ -377,11 +380,13 @@ def enter(conn: psycopg.Connection, candidate_id: int, vacancy_id: int, user_id:
         raise Conflict("vacancy_not_open", "вакансия не открыта: новых людей в воронку не берут")
     ensure_set(conn, vacancy_id)
     item = current_set(conn, vacancy_id)["items"][0]
-    run(conn, """INSERT INTO ops.candidate_vacancy (candidate_id, vacancy_id, added_by, added_at)
-                 VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING""", (candidate_id, vacancy_id, user_id, now))
+    run(conn, """INSERT INTO ops.candidate_vacancy (candidate_id, vacancy_id, added_by, added_at, origin)
+                 VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+        (candidate_id, vacancy_id, user_id, now, origin))
     _put(conn, candidate_id, vacancy_id, item, user_id, now)
-    _status(conn, candidate_id, ROW_STATUS[item["report_row"]], user_id, now,
-            f"в воронку: этап «{item['label'] or item['title']}»")
+    if not keep_status:
+        _status(conn, candidate_id, ROW_STATUS[item["report_row"]], user_id, now,
+                f"в воронку: этап «{item['label'] or item['title']}»")
     return item["slot"]
 
 

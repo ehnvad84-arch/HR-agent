@@ -1,17 +1,22 @@
-"""Отклики hh (hh-integration S1–S2): связь вакансии портала с вакансией компании на hh.
+"""Отклики hh (hh-integration S1–S2): связь вакансии портала с вакансией компании на hh и приём откликов.
 
 Одна вакансия hh — не больше одной вакансии портала, у вакансии портала — одна действующая связь (EXCLUDE в
 014_hh_integration.sql). Отвязка не удаляет строку: отклики остаются. Связь и отвязка — в audit_log (`edit`).
-К hh здесь не ходим: список активных вакансий передаёт вызывающий (hh.Api.vacancies).
+К hh здесь не ходим: список активных вакансий и отклики передаёт вызывающий (hh.Api).
+
+Откликнувшийся сразу кандидат (основание — сам прислал резюме) на «Отобранных резюме» связанной вакансии; контакт
+открывает рекрутер кнопкой (contact_hh). ФИО и контакты остаются в observation.raw и candidate.fio, в журнал не пишутся.
 """
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import psycopg
 
-from .db import j, one, rows, run
+from . import funnel, pipeline, stages
+from .db import j, one, rows, run, setting, val
+from .normalize import _dt, normalize
 
 HH_ID = re.compile(r"^[0-9]{1,20}$")
 
@@ -117,3 +122,100 @@ def unlink(conn: psycopg.Connection, vacancy_id: int, user_id: int, now: datetim
         raise NotFound
     run(conn, "UPDATE ops.hh_vacancy_link SET unlinked_at = %s WHERE id = %s", (now, cur["id"]))
     _audit(conn, user_id, vacancy_id, {"hh_unlink": cur["hh_vacancy_id"]}, now)
+
+
+# ------------------------------------------------------------------ приём одного отклика (S2)
+
+CHANNEL = "hh: отклик"
+AGENT_LOGIN = "ruware-agent"
+KIND_NOTE = {"response": "отклик hh", "invitation": "приглашение hh"}
+
+
+def agent_id(conn: psycopg.Connection) -> int:
+    """Служебный пользователь, от которого агент ставит откликнувшихся на этап (014_hh_integration.sql)."""
+    return val(conn, "SELECT id FROM app_user WHERE login = %s", (AGENT_LOGIN,))
+
+
+def _fio(resume: dict, label: str) -> str:
+    """ФИО из ответа hh; скрыто — ярлык карточки (как decisions.take)."""
+    parts = (resume.get(k) for k in ("last_name", "first_name", "middle_name"))
+    return " ".join(x.strip() for x in parts if isinstance(x, str) and x.strip()) or label
+
+
+def _owner(resume: dict) -> str | None:
+    o = resume.get("owner")
+    return str(o["id"]) if isinstance(o, dict) and o.get("id") else None
+
+
+def _candidate(conn, p: dict, n, resume: dict, source_id: int, owner_id: int | None, agent: int, kind: str,
+               now: datetime) -> int:
+    years = int(setting(conn, "retention_candidate_years", 3))
+    cid = val(conn, """
+        INSERT INTO candidate (person_id, fio, city, current_position, current_employer, relocation_ready, status,
+                               owner_id, source_id, resume_url, retention_until)
+        VALUES (%s, %s, %s, %s, %s, %s, 'picked_by_agent', %s, %s, %s, %s) RETURNING id""",
+        (p["id"], _fio(resume, p["label"]), n.city or p["city"], n.title, n.employer_current, n.relocation_ready,
+         owner_id, source_id, n.url, (now + timedelta(days=365 * years)).date()))
+    run(conn, """INSERT INTO consent (candidate_id, basis, obtained_at, channel)
+                 VALUES (%s, 'candidate_initiated', %s, %s)""", (cid, now, CHANNEL))
+    run(conn, """INSERT INTO status_history (candidate_id, from_status, to_status, changed_by, changed_at, comment)
+                 VALUES (%s, NULL, 'picked_by_agent', %s, %s, %s)""", (cid, agent, now, KIND_NOTE.get(kind, kind)))
+    run(conn, "UPDATE person SET candidate_id = %s WHERE id = %s", (cid, p["id"]))
+    return cid
+
+
+def accept(conn: psycopg.Connection, link: dict, item: dict, kind: str, now: datetime,
+           full: dict | None = None) -> str:
+    """S2: отклик или приглашение hh (элемент коллекции откликов) одной транзакцией. Наблюдение из резюме отклика
+    (raw как пришёл; full — полное резюме по resume.url, если скачано) → человек без порога → кандидат →
+    «Отобранные резюме» вакансии связи от ruware-agent; сигналы человека закрываются (взят в работу).
+    Итог: new — принят; repeated — человек уже в воронке этой вакансии; known — этот отклик уже принят;
+    full — к принятому отклику добавлено полное резюме; no_resume — отклик без резюме (удалено), только учтён.
+    Вакансия не открыта — stages.Conflict, ничего не записано."""
+    nid = str(item["id"])
+    resume = full or item.get("resume") or None
+    hh_created = _dt(item.get("created_at")) or now
+    state = (item.get("state") or {}).get("id")
+    with conn.transaction():
+        fresh = val(conn, """INSERT INTO ops.hh_response (negotiation_id, link_id, kind, employer_state, hh_created_at,
+                                                          received_at)
+                             VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (negotiation_id) DO NOTHING
+                             RETURNING negotiation_id""", (nid, link["id"], kind, state, hh_created, now))
+        if not fresh:
+            return _known(conn, nid, full, now)
+        if not resume or not resume.get("id"):
+            return "no_resume"
+        src = one(conn, "SELECT * FROM source WHERE code = 'hh'")
+        n = normalize("hh", resume)
+        res = pipeline.process(conn, src, n, resume, now, force=True)
+        p = one(conn, "SELECT id, label, city, candidate_id FROM person WHERE id = %s FOR UPDATE", (res.person_id,))
+        agent = agent_id(conn)
+        cid, repeated, keep = p["candidate_id"], False, False
+        if cid is None:
+            owner_id = val(conn, "SELECT recruiter_id FROM vacancy WHERE id = %s", (link["vacancy_id"],))
+            cid = _candidate(conn, p, n, resume, src["id"], owner_id, agent, kind, now)
+        else:
+            repeated = bool(val(conn, """SELECT 1 FROM ops.candidate_stage WHERE candidate_id = %s
+                                         AND vacancy_id = %s AND cancelled_at IS NULL LIMIT 1""",
+                                (cid, link["vacancy_id"])))
+            keep = funnel.has_open_stage(conn, cid)
+        if not repeated:
+            stages.enter(conn, cid, link["vacancy_id"], agent, now, origin="hh_response", keep_status=keep)
+        run(conn, """UPDATE alert SET state = 'taken', decided_by = %s, decided_at = %s
+                     WHERE person_id = %s AND state = 'new'""", (agent, now, p["id"]))
+        run(conn, """UPDATE ops.hh_response SET resume_id = %s, owner_id = %s, candidate_id = %s, repeated = %s,
+                         full_at = %s
+                     WHERE negotiation_id = %s""",
+            (str(resume["id"]), _owner(resume), cid, repeated, now if full else None, nid))
+        return "repeated" if repeated else "new"
+
+
+def _known(conn, nid: str, full: dict | None, now: datetime) -> str:
+    """Отклик уже принят: без записи; полное резюме, скачанное позже, обновляет наблюдение."""
+    r = one(conn, "SELECT full_at FROM ops.hh_response WHERE negotiation_id = %s FOR UPDATE", (nid,))
+    if full is None or not full.get("id") or r["full_at"] is not None:
+        return "known"
+    src = one(conn, "SELECT * FROM source WHERE code = 'hh'")
+    pipeline.process(conn, src, normalize("hh", full), full, now, force=True)
+    run(conn, "UPDATE ops.hh_response SET full_at = %s WHERE negotiation_id = %s", (now, nid))
+    return "full"
