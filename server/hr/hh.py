@@ -82,11 +82,15 @@ def pass_gate(conn_factory: ConnFactory, limiter: RateLimiter) -> None:
         gate(conn, limiter)
 
 
+DEFAULT_PORTS = {"https": 443, "http": 80}
+
+
 def api_path(url: str) -> tuple[str, dict]:
-    """Ссылка из ответа hh (resume.url, collections[].url) → путь и параметры. Только https и хост HH_API,
-    иначе токен ушёл бы по чужому адресу."""
+    """Ссылка из ответа hh (resume.url, collections[].url) → путь и параметры. Только https, хост и порт HH_API
+    (порт по умолчанию — явный :443 или без порта — один и тот же), иначе токен ушёл бы по чужому адресу."""
     u, base = urlparse(url or ""), urlparse(get_config().hh_api)
-    if u.scheme != "https" or not u.hostname or u.hostname != base.hostname or u.port != base.port \
+    if u.scheme != "https" or not u.hostname or u.hostname != base.hostname \
+            or (u.port or 443) != (base.port or DEFAULT_PORTS.get(base.scheme)) \
             or u.username or u.password or not u.path.startswith("/"):
         raise ForeignUrl("hh вернул ссылку на чужой адрес — запрос не отправлен")
     return u.path, dict(parse_qsl(u.query))

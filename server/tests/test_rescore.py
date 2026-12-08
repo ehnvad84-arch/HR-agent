@@ -163,3 +163,16 @@ def test_s10_rescore_profile_dismisses_signals_without_core(conn, conn_factory, 
     assert st == {bad: "dismissed", good: "new"}
     assert db.val(conn, "SELECT decided_at FROM alert WHERE id = %s", (bad,)) is not None
     assert stats.extra["dismissed"] == 1
+
+
+
+def test_current_profiles_paused_codes_once(conn, monkeypatch):
+    """Ревью m8: должности на паузе считаются один раз на список профилей, а не на каждый профиль."""
+    from hr import pipeline
+    for code in ("a1", "a2", "a3"):
+        profile(conn, code=code, title=f"Должность {code}", keywords=["x"])
+    calls = []
+    real = pipeline.paused_codes
+    monkeypatch.setattr(pipeline, "paused_codes", lambda c: calls.append(1) or real(c))
+    assert len(pipeline.current_profiles(conn, collecting=True)) >= 3
+    assert len(calls) == 1

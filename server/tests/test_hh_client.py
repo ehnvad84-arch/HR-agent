@@ -238,7 +238,8 @@ def test_s04_lock_direct_hh_calls_are_known():
                                  "https://evil.example/negotiations/response",
                                  "https://api.hh.ru.evil.example/resumes/r1",
                                  "https://api.hh.ru@evil.example/resumes/r1",
-                                 "//api.hh.ru/resumes/r1", "javascript:alert(1)", ""])
+                                 "//api.hh.ru/resumes/r1", "javascript:alert(1)", "",
+                                 "https://api.hh.ru:8443/resumes/r1"])
 def test_s02_foreign_link_refused_without_request(conn_factory, clock, url):
     fake = FakeHH()
     with pytest.raises(hh.ForeignUrl):
@@ -246,6 +247,11 @@ def test_s02_foreign_link_refused_without_request(conn_factory, clock, url):
     assert fake.calls == []
     assert hh.refusal(hh.ForeignUrl("x")) == "hh_unavailable"
 
+
+
+def test_s02_explicit_default_port_same_host_allowed():
+    """Ревью m9: ссылка с явным портом https по умолчанию (:443) того же хоста — та же HH_API, не чужая."""
+    assert hh.api_path("https://api.hh.ru:443/resumes/r1?topic_id=5") == ("/resumes/r1", {"topic_id": "5"})
 
 def test_s02_link_followed_with_its_query(conn_factory, clock):
     fake = FakeHH()

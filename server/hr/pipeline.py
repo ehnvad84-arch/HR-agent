@@ -155,7 +155,10 @@ def current_profiles(conn: psycopg.Connection, collecting: bool = False) -> list
         FROM role_profile rp JOIN department d ON d.id = rp.department_id
         WHERE rp.is_active AND rp.approved_by IS NOT NULL AND rp.approved_at IS NOT NULL
         ORDER BY rp.code, rp.approved_at DESC, rp.id DESC"""))
-    return [p for p in out if p["code"] not in paused_codes(conn)] if collecting else out
+    if not collecting:
+        return out
+    paused = paused_codes(conn)                          # один запрос на список, не на каждый профиль
+    return [p for p in out if p["code"] not in paused]
 
 
 def paused_codes(conn: psycopg.Connection) -> set[str]:
