@@ -428,6 +428,7 @@ def test_s7_offer_declined_only_on_offer(conn, vid, people):
 def test_s7_other_needs_comment_from_setting(conn, vid, people):
     cid = candidate(conn)
     stages.enter(conn, cid, vid, people["rec"], NOW)
+    db.run(conn, "UPDATE settings SET value = '100' WHERE key = 'stage_fail_other_min'")   # порог v1.3.0
     with pytest.raises(stages.Invalid):
         stages.mark(conn, cid, vid, 1, "failed", people["rec"], NOW, reason="other", comment=OTHER_100[:99])
     stages.mark(conn, cid, vid, 1, "failed", people["rec"], NOW, reason="other", comment=OTHER_100)

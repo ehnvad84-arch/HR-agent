@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException
 
 from .. import auth, embed, scope, search, views
-from ..db import ConnFactory, one, setting
+from ..db import ConnFactory, j, one, run, setting
 from ..deps import get_conn_factory
 
 router = APIRouter()
@@ -19,10 +19,13 @@ BAD_SORT = HTTPException(422, {"error": "validation", "message": "Неизвес
 @router.get("/api/base")
 def base(user: Reader, conn_factory: Conn, dept: str | None = None, city: str | None = None,
          role: str | None = None, score_min: int | None = None, where: str | None = None,
-         source: str | None = None, sort: str = "score", dir: str = "desc", page: int = 0, fit: str | None = None):
+         source: str | None = None, sort: str = "score", dir: str = "desc", page: int = 0, fit: str | None = None,
+         by: str | None = None, q: str | None = None):
     """fit — «Подходящие» из «Базы должностей» (S49): балл именно по этой должности, а не лучший из всех;
-    без «не наш» по ней и без выбывших — как подбор под вакансию (S22)."""
+    без «не наш» по ней и без выбывших — как подбор под вакансию (S22). by=name — поиск по фамилии (S11)."""
     sc = user[1]
+    if by == "name":
+        return _by_name(user[0], sc, conn_factory, q)
     if fit and not sc.code_ok(fit):
         raise HTTPException(404, {"error": "not_found", "message": "Должность не найдена"})
     try:
@@ -32,6 +35,21 @@ def base(user: Reader, conn_factory: Conn, dept: str | None = None, city: str | 
                               codes=None if sc.all else sc.codes, me=user[0].id)
     except ValueError:
         raise BAD_SORT from None
+
+
+def _by_name(u: auth.User, sc: scope.Scope, conn_factory: ConnFactory, q: str | None) -> dict:
+    """hh-integration S11: только отделу персонала (право base.all); каждый поиск — в audit_log с числом
+    найденных, без текста запроса (security.md)."""
+    if not sc.all:
+        raise HTTPException(403, {"error": "forbidden", "message": "Поиск по фамилии — только отделу персонала"})
+    with conn_factory() as conn:
+        try:
+            out = views.base(conn, by="name", q=q)
+        except views.BadQuery as e:
+            raise HTTPException(422, {"error": "validation", "message": str(e)}) from None
+        run(conn, """INSERT INTO audit_log (user_id, action, object_type, object_id, detail)
+                     VALUES (%s, 'search', 'person', NULL, %s)""", (u.id, j({"by": "name", "found": out["total"]})))
+    return out
 
 
 def _matching(vacancy_id: int, conn_factory, sort: str, dir: str, page: int, city: str | None,

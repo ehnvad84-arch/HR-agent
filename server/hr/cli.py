@@ -134,6 +134,12 @@ def main(argv: list[str] | None = None) -> int:
                   "«API и автоматизация процессов» (https://hh.ru/article/27029) — вопрос к менеджеру hh.")
         else:
             print("Поиск по базе резюме через API: открыт.")
+        if res.get("missing_groups"):
+            groups = ", ".join(f"{g['id']} «{g['name']}»" for g in res["missing_groups"])
+            print(f"Отклики hh через API: ЗАКРЫТЫ — нет групп method_access: {groups}. Отклики в воронку не придут; "
+                  "доступ даёт администратор аккаунта hh.")
+        else:
+            print("Отклики hh через API: открыты.")
         for s in res["services"] or [{"type": None}]:
             if s["type"] is None:
                 print("Платных услуг API нет.")
@@ -144,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Просмотров резюме на сегодня осталось: через API {api_left}, на сайте {res['views_left_site']}.")
         if res["found"] is not None:
             print(f"По запросу «инженер» в Краснодаре видно резюме: {res['found']}.")
-        return 0 if res["search_access"] else 1
+        return 0 if res["search_access"] and not res.get("missing_groups") else 1
     elif args.cmd == "run":
         from . import tasks
         res = tasks.run(args.task)

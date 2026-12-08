@@ -9,7 +9,7 @@ from .db import j, one, rows, val
 
 KIND_TITLE = {"threshold": "Пороги", "weight": "Веса", "profile": "Профили должностей", "template": "Шаблоны",
               "source": "Источники и пределы", "permission": "Права", "synonyms": "Синонимы",
-              "stages": "Этапы вакансий"}
+              "stages": "Этапы вакансий", "rescore": "Переоценка базы"}
 
 
 def changelog(conn: psycopg.Connection, date_from: date, date_to: date) -> list[dict]:

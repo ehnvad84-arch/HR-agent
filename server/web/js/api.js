@@ -192,6 +192,8 @@ export function createClient({ fetchImpl, session = defaultSession, reauth = nul
     post: (path, body, options) => request("POST", path, { ...options, body }),
     /** body — объект, уйдёт как JSON (замена: синонимы ключей). */
     put: (path, body, options) => request("PUT", path, { ...options, body }),
+    /** Снять связь и т. п.: DELETE с CSRF; ответ 204 без тела — null. */
+    delete: (path, options) => request("DELETE", path, options),
     /** form — FormData (загрузка файла ДИ). */
     upload: (path, form, options) => request("POST", path, { ...options, form }),
     /** Окно входа для 401: функция возвращает промис, который завершается после успешного входа. */

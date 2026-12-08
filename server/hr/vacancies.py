@@ -1,7 +1,9 @@
 """Вакансии, которые заводит рекрутер (S21, S23, S38). Заявки из 1С — фича exchange-1c.
 
-Закрытие — с комментарием не короче decision_comment_min (проверку дублирует СУБД, схема:527);
-keep_sourcing не трогается: наблюдение по должности продолжается (пункт 24).
+Закрытие — с комментарием не короче decision_comment_min (проверку дублирует СУБД, схема:527).
+hh-integration S9: у последней вакансии должности закрытие спрашивает «Продолжать поиск людей по должности?»
+(vacancy.keep_sourcing); «нет» ставит должность на паузу (profiles.paused), новая вакансия и «Открыть заново»
+включают поиск сами. Пауза и включение пишутся в agent_change (kind «source»).
 Пауза (funnel-report S14): дни паузы и время закрытия до «Открыть заново» — в ops.vacancy_pause, в срок ведения
 не входят; день — по Москве.
 """
@@ -11,7 +13,7 @@ from datetime import datetime
 
 import psycopg
 
-from . import stages
+from . import profiles, stages
 from .db import j, one, rows, run, setting, val
 
 MSK = stages.MSK
@@ -40,12 +42,21 @@ def listing(conn: psycopg.Connection, only: frozenset[int] | None = None) -> dic
                (SELECT count(*) FROM ops.candidate_stage cs                -- статус один на человека, этап — на пару
                 WHERE cs.vacancy_id = v.id AND cs.outcome IS NULL AND cs.cancelled_at IS NULL) AS in_work,
                coalesce(ss.state = 'proposed', false) AS stages_pending,
-               coalesce(ss.state = 'declined', false) AS stages_declined
+               coalesce(ss.state = 'declined', false) AS stages_declined, hl.hh_link, v.keep_sourcing
         FROM vacancy v JOIN role_profile rp ON rp.id = v.role_profile_id
         LEFT JOIN LATERAL (SELECT state FROM ops.stage_set WHERE vacancy_id = v.id
                            ORDER BY version DESC LIMIT 1) ss ON true
+        LEFT JOIN LATERAL (                                   -- hh-integration S1: действующая связь с вакансией hh
+            SELECT json_build_object('hh_vacancy_id', l.hh_vacancy_id, 'name', l.hh_name, 'area', l.hh_area,
+                                     'linked_at', l.linked_at, 'polled_at', l.polled_at, 'error', l.poll_error,
+                                     'responses', (SELECT count(*) FROM ops.hh_response r WHERE r.link_id = l.id))
+                   AS hh_link
+            FROM ops.hh_vacancy_link l WHERE l.vacancy_id = v.id AND l.unlinked_at IS NULL) hl ON true
         WHERE %s::bigint[] IS NULL OR v.id = ANY(%s)
         ORDER BY v.opened_at DESC, v.id DESC""", (list(only) if only is not None else None,) * 2)
+    stopped = profiles.paused_codes(conn)
+    for v in items:
+        v["sourcing_paused"] = v["role_code"] in stopped    # S9: чип «поиск остановлен» на карточке
     return {"open": [v for v in items if v["state"] in ("open", "on_hold")],
             "closed": [v for v in items if v["state"] in ("closed", "cancelled")]}
 
@@ -105,31 +116,75 @@ def create(conn: psycopg.Connection, role_profile_id: int, title: str, user_id: 
         hiring_manager_id = (default_manager(conn, role_profile_id) or {}).get("hiring_manager_id")
     if _role_of(conn, hiring_manager_id) not in MANAGER_ROLES:
         raise Invalid("руководитель-заказчик: выберите руководителя подразделения")
+    code = val(conn, "SELECT code FROM role_profile WHERE id = %s", (role_profile_id,))
+    was_paused = code in profiles.paused_codes(conn)
     vid = val(conn, """INSERT INTO vacancy (role_profile_id, title, headcount, target_date, recruiter_id,
                                             hiring_manager_id, origin)
                        VALUES (%s, %s, %s, %s, %s, %s, 'recruiter') RETURNING id""",
               (role_profile_id, title.strip(), headcount, target_date, recruiter_id, hiring_manager_id))
     stages.ensure_set(conn, vid)                    # funnel-report S2: 8 стандартных этапов, работать можно сразу
+    if was_paused:
+        _sourcing_change(conn, code, True, vid, title.strip(), user_id, None)
     return vid
 
 
+def sourcing_paused(conn: psycopg.Connection, role_profile_id: int) -> bool:
+    """S9: поиск людей по должности этого профиля остановлен (любой версии профиля)."""
+    return val(conn, "SELECT code FROM role_profile WHERE id = %s", (role_profile_id,)) in profiles.paused_codes(conn)
+
+
+def _sourcing_change(conn, code: str, on: bool, vacancy_id: int, title: str, user_id: int,
+                     now: datetime | None) -> None:
+    role = val(conn, """SELECT title FROM role_profile WHERE code = %s
+                        ORDER BY approved_at DESC NULLS LAST, id DESC LIMIT 1""", (code,))
+    note = (f"поиск людей по должности «{role}» снова включён: вакансия «{title}»" if on else
+            f"поиск людей по должности «{role}» остановлен при закрытии вакансии «{title}»")
+    run(conn, """INSERT INTO agent_change (kind, before, after, applied_by, applied_at, note)
+                 VALUES ('source', %s, %s, %s, coalesce(%s, now()), %s)""",
+        (j({"role_code": code, "sourcing": not on}), j({"role_code": code, "sourcing": on, "vacancy_id": vacancy_id}),
+         user_id, now, note))
+
+
 def _vacancy(conn, vacancy_id: int) -> dict:
-    v = one(conn, "SELECT id, state FROM vacancy WHERE id = %s FOR UPDATE", (vacancy_id,))
+    v = one(conn, """SELECT v.id, v.state, v.title, rp.code FROM vacancy v
+                     JOIN role_profile rp ON rp.id = v.role_profile_id WHERE v.id = %s FOR UPDATE OF v""",
+            (vacancy_id,))
     if not v:
         raise NotFound
     return v
 
 
-def close(conn: psycopg.Connection, vacancy_id: int, comment: str, user_id: int, now: datetime) -> str:
-    minimum = int(setting(conn, "decision_comment_min", 200))
+def is_last(conn: psycopg.Connection, vacancy_id: int) -> bool:
+    """S9: других открытых или на паузе вакансий этой должности (любой версии профиля) нет."""
+    return not val(conn, """SELECT 1 FROM vacancy o JOIN role_profile x ON x.id = o.role_profile_id
+                            WHERE o.id <> %s AND o.state IN ('open', 'on_hold')
+                              AND x.code = (SELECT rp.code FROM vacancy v JOIN role_profile rp
+                                            ON rp.id = v.role_profile_id WHERE v.id = %s)""",
+                   (vacancy_id, vacancy_id))
+
+
+def close(conn: psycopg.Connection, vacancy_id: int, comment: str, user_id: int, now: datetime,
+          keep_sourcing: bool | None = None) -> str:
+    """keep_sourcing — ответ на «Продолжать поиск людей по должности?» (S9): обязателен у последней вакансии
+    должности; при другой открытой вопрос не задаётся, без ответа — «да»."""
+    minimum = int(setting(conn, "decision_comment_min", 1))
     if len(comment.strip()) < minimum:
         raise Invalid(f"комментарий не короче {minimum} знаков")
-    if _vacancy(conn, vacancy_id)["state"] == "closed":
+    v = _vacancy(conn, vacancy_id)
+    if v["state"] == "closed":
         raise Conflict("вакансия уже закрыта")
-    run(conn, """UPDATE vacancy SET state = 'closed', close_comment = %s, closed_by = %s, closed_at = %s
-                 WHERE id = %s""", (comment.strip(), user_id, now.date(), vacancy_id))
+    if keep_sourcing is None:
+        if is_last(conn, vacancy_id):
+            raise Invalid("ответьте, продолжать ли поиск людей по должности")
+        keep_sourcing = True
+    day = now.astimezone(MSK).date()                # день закрытия — по Москве, как у паузы и «Открыть заново»
+    run(conn, """UPDATE vacancy SET state = 'closed', close_comment = %s, closed_by = %s, closed_at = %s,
+                                    closed_ts = %s, keep_sourcing = %s
+                 WHERE id = %s""", (comment.strip(), user_id, day, now, keep_sourcing, vacancy_id))
     run(conn, """UPDATE ops.vacancy_pause SET to_date = GREATEST(from_date, %s)
-                 WHERE vacancy_id = %s AND to_date IS NULL""", (now.date(), vacancy_id))   # S14: пауза — до закрытия
+                 WHERE vacancy_id = %s AND to_date IS NULL""", (day, vacancy_id))   # S14: пауза — до закрытия
+    if v["code"] in profiles.paused_codes(conn):
+        _sourcing_change(conn, v["code"], False, vacancy_id, v["title"], user_id, now)
     return "closed"
 
 
@@ -184,11 +239,15 @@ def reopen(conn: psycopg.Connection, vacancy_id: int, user_id: int, now: datetim
     v = _vacancy(conn, vacancy_id)
     if v["state"] in ("open", "on_hold"):
         raise Conflict("вакансия уже открыта")
+    was_paused = v["code"] in profiles.paused_codes(conn)
     _settle_pause(conn, v)
     # S14: время закрытия в срок ведения не входит — пауза closed_gap от даты закрытия до сегодня
     run(conn, """INSERT INTO ops.vacancy_pause (vacancy_id, from_date, to_date, kind, by)
                  SELECT id, closed_at, GREATEST(closed_at, %s), 'closed_gap', %s FROM vacancy
                  WHERE id = %s AND closed_at IS NOT NULL""", (now.astimezone(MSK).date(), user_id, vacancy_id))
-    run(conn, "UPDATE vacancy SET state = 'open', closed_at = NULL, closed_by = NULL WHERE id = %s", (vacancy_id,))
+    run(conn, """UPDATE vacancy SET state = 'open', closed_at = NULL, closed_ts = NULL, closed_by = NULL
+                 WHERE id = %s""", (vacancy_id,))
     _audit(conn, user_id, vacancy_id, {"reopen": True}, now)
+    if was_paused:                                  # S9: «Открыть заново» включает поиск по должности
+        _sourcing_change(conn, v["code"], True, vacancy_id, v["title"], user_id, now)
     return "open"

@@ -1,7 +1,7 @@
 """T11: сигналы «обратите внимание» (S21–S27)."""
 from datetime import timedelta
 
-from factories import hh_item, profile, source
+from factories import closed_vacancy, hh_item, profile, source
 
 from hr import db
 from hr.normalize import normalize
@@ -138,3 +138,14 @@ def test_events_marked_processed(conn, clock):
     profile(conn)
     ingest(conn, hh_item(), clock)
     assert db.val(conn, "SELECT count(*) FROM obs_event WHERE NOT processed") == 0
+
+
+def test_s9_no_new_alerts_by_paused_role(conn, clock):
+    """hh-integration S9: должность на паузе не даёт новых сигналов (человек заведён раньше)."""
+    eng = profile(conn)
+    r = ingest(conn, hh_item(), clock)
+    db.run(conn, "UPDATE alert SET state = 'taken'")
+    closed_vacancy(conn, eng, keep_sourcing=False)
+    clock.advance(days=1)
+    ingest(conn, changed(), clock)
+    assert [x for x in alerts(conn, r.person_id) if x["state"] == "new"] == []

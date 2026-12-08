@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  OTHER_MIN, buildMark, closePrompt, markToast, meetingNext, otherCounter, otherMin, outcomeForm, reasonGroups,
+  OTHER_MIN, buildMark, closePrompt, markToast, meetingNext, otherCounter, otherLabel, otherMin, outcomeForm, reasonGroups,
 } from "../../web/js/screens/outcome-model.js";
 
 const STAGES = [
@@ -77,13 +77,17 @@ test("S7: «Отказ от оффера» — только на строке «
   assert.equal(reasonGroups(REASONS, "refused", "security").groups[0].items.some((i) => i.code === "offer_declined"), false);
 });
 
-test("S7: «Другое» — комментарий от порога, счётчик знаков берёт порог 100", () => {
-  assert.equal(OTHER_MIN, 100);
-  const other = (text) => buildMark({ slot: 4, outcome: "failed", reason: "other", comment: text });
+test("S7, S8: «Другое» — комментарий от порога; без своего порога хватает одного знака", () => {
+  assert.equal(OTHER_MIN, 1);
+  const other = (text, min = 100) => buildMark({ slot: 4, outcome: "failed", reason: "other", comment: text, min });
   assert.equal(other("коротко").ok, false);
-  assert.match(other("коротко").error, /не короче 100 знаков/);
+  assert.match(other("коротко").error, /не короче 100 знаков/);   // порог поднят человеком в настройках
   const long = "а".repeat(100);
   assert.deepEqual(other(long), { ok: true, payload: { slot: 4, outcome: "failed", reason: "other", comment: long } });
+  const bare = (text) => buildMark({ slot: 4, outcome: "failed", reason: "other", comment: text });
+  assert.equal(bare("").ok, false);
+  assert.equal(bare("   ").error, "Опишите причину: комментарий обязателен");   // без минимума: «не короче 1 знаков» не пишем
+  assert.deepEqual(bare("."), { ok: true, payload: { slot: 4, outcome: "failed", reason: "other", comment: "." } });
   assert.equal(buildMark({ slot: 4, outcome: "failed", reason: "other", comment: "а".repeat(60), min: 50 }).ok, true);   // порог сервера строже/мягче
 });
 
@@ -124,14 +128,25 @@ test("S9: вышли все ставки — предложение закрыт
 });
 
 test("S7: счётчик «Другое» — «0 из 100 знаков», по символам без пробелов по краям", () => {
-  assert.equal(otherCounter(""), "0 из 100 знаков");
-  assert.equal(otherCounter("  привет  "), "6 из 100 знаков");
+  assert.equal(otherCounter("", 100), "0 из 100 знаков");
+  assert.equal(otherCounter("  привет  ", 100), "6 из 100 знаков");
   assert.equal(otherCounter("а".repeat(120), 150), "120 из 150 знаков");
+});
+
+test("S8: порог 1 и меньше — счётчик «N знаков», без «из 1»; подпись поля — «обязательно»", () => {
+  assert.equal(otherCounter(""), "0 знаков");   // по умолчанию порога нет
+  assert.equal(otherCounter("."), "1 знак");
+  assert.equal(otherCounter("  привет  ", 1), "6 знаков");
+  assert.equal(otherCounter("абв", 0), "3 знака");
+  assert.equal(otherLabel(1), "Комментарий (обязательно)");
+  assert.equal(otherLabel(0), "Комментарий (обязательно)");
+  assert.equal(otherLabel(100), "Комментарий (обязательно, от 100 знаков)");
 });
 
 test("S7: порог «Другое» — из справочника сервера (settings.stage_fail_other_min), без него — по умолчанию", () => {
   assert.equal(otherMin({ other_min: 150, reasons: [] }), 150);
   assert.equal(otherMin({ other_min: 0 }), 0);
+  assert.equal(otherMin({ other_min: 1 }), 1);
   assert.equal(otherMin({ reasons: [] }), OTHER_MIN);
   assert.equal(otherMin({ other_min: "много" }), OTHER_MIN);
   assert.equal(otherMin(null), OTHER_MIN);

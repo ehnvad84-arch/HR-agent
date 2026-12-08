@@ -13,6 +13,7 @@ from ..clock import Clock
 from ..config import get_config
 from ..db import ConnFactory, one
 from ..deps import get_clock, get_conn_factory, get_hh_http
+from ..http import RateLimiter
 
 router = APIRouter()
 Manager = Annotated[auth.User, Depends(auth.require("collect.run"))]   # все специалисты отдела персонала (S13)
@@ -21,7 +22,7 @@ Conn = Annotated[ConnFactory, Depends(get_conn_factory)]
 
 def _limits(conn_factory, http, clock) -> dict:
     try:
-        return hh.limits_today(conn_factory, http, clock.now())
+        return hh.limits_today(conn_factory, http, clock.now(), limiter=RateLimiter(clock))
     except jobs.JobError as e:
         raise HTTPException(503, {"error": "hh", "message": f"hh: {e}"}) from None
     except httpx.HTTPError:
@@ -46,12 +47,14 @@ DEFAULT_AREAS = [{"id": "113", "name": "Вся Россия"}, {"id": "1438", "n
 
 
 @router.get("/api/hh/areas")
-def areas(user: Manager, http: Annotated[httpx.Client, Depends(get_hh_http)], q: str = ""):
+def areas(user: Manager, conn_factory: Conn, http: Annotated[httpx.Client, Depends(get_hh_http)],
+          clock: Annotated[Clock, Depends(get_clock)], q: str = ""):
     """Регионы и города hh для окна загрузки (S46): без запроса — быстрый выбор, с запросом — подсказка hh."""
     q = q.strip()
     if len(q) < 2:
         return {"items": DEFAULT_AREAS}
     try:
+        hh.pass_gate(conn_factory, RateLimiter(clock))
         r = http.get(f"{get_config().hh_api}/suggests/areas", params={"text": q[:60]}, timeout=10.0)
         r.raise_for_status()
         found = [{"id": str(a["id"]), "name": a.get("text") or a.get("name")} for a in r.json().get("items") or []

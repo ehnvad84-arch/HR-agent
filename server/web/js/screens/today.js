@@ -15,8 +15,8 @@ import { isCabinet } from "../nav-model.js";
 import { chip, face, myScoreChip, personHref, personName, scoreBadge, summaryBlock } from "../people.js";
 import { hashFor } from "../router.js";
 import { emptyCard, errorLine, errorText, field, mountAsync, sheet, toast } from "../ui.js";
-import { otherCounter, otherMin, reasonGroups } from "./outcome-model.js";
-import { buildStalledClose, closeTargets, normalizeToday, reserveOption } from "./today-model.js";
+import { otherCounter, otherLabel, otherMin, reasonGroups } from "./outcome-model.js";
+import { buildStalledClose, closeTargets, normalizeToday, reserveOption, signalRole } from "./today-model.js";
 import {
   EMPTY_SIGNALS, EMPTY_VACANCIES, NO_HANDOFFS, customerLine, hrLine, managerBadge, matchingLabel, normalizeManagerToday, vacancyMeta, zoneTitles,
 } from "./manager-model.js";
@@ -29,9 +29,9 @@ const nameLine = (person) => h("div.namewrap", face(person, { small: true }),
 
 function signalCard(row, env) {
   const reason = alertReason(row.reason);
-  const dossier = () => env.go("person", { id: row.person_id });
+  const dossier = () => env.go("person", { id: row.person_id }, signalRole(row));
   const profiles = row.role_profile_id ? [{ role_profile_id: row.role_profile_id, role_title: row.role_title, score: row.score }] : [];
-  /** «Временно отложить» и «Категорически нет»: общее окно комментария (200 знаков); после сохранения карточка гаснет. */
+  /** «Временно отложить» и «Категорически нет»: общее окно комментария (обязателен, любой длины); после сохранения карточка гаснет. */
   const decide = (kind) => async () => {
     const result = await openDecisionSheet({ api: env.api, signal: env.signal, kind, person: row, matches: profiles });
     if (!result.saved) return;
@@ -41,7 +41,7 @@ function signalCard(row, env) {
   };
   const card = actionCard(({ btns, status }) =>
     h("div.row.sigrow", scoreBadge(row.score), face(row, { size: "lg" }),
-      h("div.grow", h("div.t1", h("a", { href: personHref(row.person_id) }, personName(row))),
+      h("div.grow", h("div.t1", h("a", { href: personHref(row.person_id, signalRole(row).role) }, personName(row))),
         h("div.t2", [row.role_title, row.city].filter(Boolean).join(" · ")),
         h("div.t2", { style: "color:var(--ink2)" }, row.headline),
         h("div.chips", chip(reason.title, reason.tone)),
@@ -177,7 +177,7 @@ async function closeSheet(row, card, env) {
     counter.hidden = !other;
     counter.textContent = otherCounter(comment.input.value, min);
     counter.classList.toggle("bad", countChars(comment.input.value) < min);
-    comment.root.querySelector("label").textContent = other ? `Комментарий (обязательно, от ${min} знаков)` : "Комментарий (необязательно)";
+    comment.root.querySelector("label").textContent = other ? otherLabel(min) : "Комментарий (необязательно)";
   };
   target.addEventListener("change", () => { fill(); sync(); });
   reason.addEventListener("change", sync);
@@ -346,7 +346,7 @@ function managerSignalCard(row, env) {
   const reason = alertReason(row.reason);
   const card = actionCard(({ btns }) =>
     h("div.row.sigrow", h("div", { style: "display:grid;gap:6px;justify-items:center" }, scoreBadge(row.score), myScoreChip(row)), face(row, { size: "lg" }),
-      h("div.grow", h("div.t1", h("a", { href: personHref(row.person_id) }, personName(row))),
+      h("div.grow", h("div.t1", h("a", { href: personHref(row.person_id, signalRole(row).role) }, personName(row))),
         h("div.t2", [row.role_title, row.city].filter(Boolean).join(" · ")),
         h("div.t2", { style: "color:var(--ink2)" }, row.headline),
         h("div.chips", chip(reason.title, reason.tone)),
@@ -354,7 +354,7 @@ function managerSignalCard(row, env) {
       summaryBlock(row.summary)),
   [
     handoffControl({ api: env.api, signal: env.signal, session: env.session, person: row, existing: env.handed.get(row.person_id) || null }),
-    h("button.b.tint", { type: "button", onClick: () => env.go("person", { id: row.person_id }) }, "Досье"),
+    h("button.b.tint", { type: "button", onClick: () => env.go("person", { id: row.person_id }, signalRole(row)) }, "Досье"),
   ]);
   return card.el;
 }

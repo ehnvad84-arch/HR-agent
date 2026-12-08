@@ -18,6 +18,8 @@ PEOPLE = [
 @pytest.fixture
 def people(conn, clock):
     profile(conn, weights={"geo": 100})   # все трое из Краснодара — порог проходят все
+    # hh-integration S10 обнулил бы ОТК и продажи (ни ключей, ни названия) — правило здесь выключено
+    db.run(conn, "UPDATE settings SET value = '0' WHERE key = 'core_title_min'")
     ids = {}
     for key, title, skills, company in PEOPLE:
         it = hh_item(id=key, title=title, skill_set=skills, area={"id": "53", "name": "Краснодар"},

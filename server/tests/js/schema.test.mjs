@@ -11,10 +11,10 @@ const at = (d, h, m, s = 0) => new Date(2026, 9, d, h, m, s).toISOString();   //
 
 const ZERO = { seen: 0, new: 0, changed: 0, persons: 0, alerts: 0, skipped: 0, errors: 0, pages: 0, limit_reached: false, note: null, extra: {} };
 
-test("задачи — тринадцать, по-русски, в порядке пути данных", () => {
-  assert.deepEqual(JOBS.map(([code]) => code), ["collect_hh", "import_files", "mark_gone", "score", "alerts", "collect_social", "photos",
+test("задачи — четырнадцать, по-русски, в порядке пути данных", () => {
+  assert.deepEqual(JOBS.map(([code]) => code), ["collect_hh", "collect_hh_responses", "import_files", "mark_gone", "score", "alerts", "collect_social", "photos",
     "digest", "apply_digest", "digest_mail", "weekly_report", "rescore_profile", "reembed_night"]);
-  assert.deepEqual(JOBS.map(([, title]) => title), ["Сбор с hh", "Выгрузки из кабинетов", "Проверка пропавших", "Оценка и разборы", "Сигналы",
+  assert.deepEqual(JOBS.map(([, title]) => title), ["Сбор с hh", "Отклики hh", "Выгрузки из кабинетов", "Проверка пропавших", "Оценка и разборы", "Сигналы",
     "Следы в сети", "Фото", "Недельная сводка", "Применение решений", "Утренний дайджест", "Недельный отчёт", "Пересчёт по профилю", "Пересчёт векторов"]);
   assert.equal(jobTitle("rescore_profile"), "Пересчёт по профилю");
   assert.equal(jobTitle("новая_задача"), "новая_задача");
@@ -128,17 +128,17 @@ test("задача «идёт» давно: считаем прерванной,
 
 test("S34: все задачи списком — незапускавшиеся помечены, незнакомые добавлены в конец", () => {
   const rows = jobRows([ROW, { ...ROW, job: "photos" }, { ...ROW, job: "тайная_задача" }], NOW);
-  assert.equal(rows.length, 14);
-  assert.deepEqual(rows.slice(0, 3).map((r) => r.job), ["collect_hh", "import_files", "mark_gone"]);
+  assert.equal(rows.length, 15);
+  assert.deepEqual(rows.slice(0, 4).map((r) => r.job), ["collect_hh", "collect_hh_responses", "import_files", "mark_gone"]);
   assert.equal(rows[0].never, false);
-  assert.equal(rows[1].never, true);
-  assert.equal(rows[1].statusText, "ещё не запускалась");
-  assert.equal(rows[1].title, "Выгрузки из кабинетов");
-  assert.equal(rows[1].when, "");
+  assert.equal(rows[2].never, true);
+  assert.equal(rows[2].statusText, "ещё не запускалась");
+  assert.equal(rows[2].title, "Выгрузки из кабинетов");
+  assert.equal(rows[2].when, "");
   assert.equal(rows.find((r) => r.job === "photos").never, false);
   assert.equal(rows.at(-1).job, "тайная_задача");
   assert.equal(rows.at(-1).title, "тайная_задача");
-  assert.equal(jobRows([], NOW).length, 13);
+  assert.equal(jobRows([], NOW).length, 14);
   assert.equal(jobRows(null, NOW).every((r) => r.never), true);
 });
 
@@ -212,4 +212,44 @@ test("S11: предел полных резюме hh исчерпан — тол
 test("несколько условий — несколько строк, по порядку важности", () => {
   const notes = schemaNotices({ vectors: { ...VEC, pending: 10, down_since: at(29, 3, 0) }, quota: { hh_full_resume: { used: 5, limit: 5 } } });
   assert.deepEqual(notes.map((n) => n.key), ["embed_down", "vectors_pending", "hh_full_cap"]);
+});
+
+// ------------------------------------------------------------------ hh-integration S4: «Отклики hh»
+
+const RESP_OK = { job: "collect_hh_responses", started_at: at(29, 13, 0), finished_at: at(29, 13, 0, 4), ok: true, error: null,
+  stats: { ...ZERO, new: 41, changed: 5, skipped: 1, extra: { vacancies: 3, new: 41, repeated: 2, known: 7, no_resume: 0, full: 5 } } };
+const RESP_DOWN = { job: "collect_hh_responses", started_at: at(29, 14, 0), finished_at: at(29, 14, 0, 2), ok: false, error: "hh не отвечает",
+  stats: { ...ZERO, extra: { vacancies: 3 } } };
+
+test("S4: итог задачи «Отклики hh» — вакансий, новых откликов, повторных словами", () => {
+  assert.deepEqual(statFacts("collect_hh_responses", RESP_OK.stats),
+    ["вакансий 3", "новых откликов 41", "повторных 2", "полных резюме 5", "вакансий пропущено 1"]);
+  assert.deepEqual(statFacts("collect_hh_responses", { ...ZERO, extra: { vacancies: 2, new: 0, repeated: 0 } }), ["вакансий 2"]);
+  assert.equal(runInfo(RESP_OK, NOW).title, "Отклики hh");
+});
+
+test("ревью M3: резюме откликов, скрытые или удалённые на hh, — в итоге прогона", () => {
+  assert.deepEqual(statFacts("collect_hh_responses", { ...ZERO, extra: { vacancies: 1, full: 2, unavailable: 1 } }),
+    ["вакансий 1", "полных резюме 2", "резюме недоступно 1"]);
+});
+
+test("S4: пропущенный опрос — чип «пропущен» и причина, а не «ошибка»", () => {
+  const run = runInfo(RESP_DOWN, NOW);
+  assert.equal(run.statusText, "пропущен");
+  assert.equal(run.tone, "o");
+  assert.equal(run.error, "hh не отвечает");
+  assert.equal(runInfo({ ...RESP_OK }, NOW).statusText, "готово");
+  assert.equal(runInfo({ ...RESP_DOWN, job: "collect_hh" }, NOW).statusText, "ошибка");   // у других задач слово прежнее
+});
+
+test("S4: «Схема» предупреждает, что отклики не собираются, и причину; когда последний опрос удался — молчит", () => {
+  const notes = schemaNotices({ jobs: [RESP_DOWN] });
+  assert.deepEqual(notes.map((n) => n.key), ["hh_responses_down"]);
+  assert.equal(notes[0].text, "Отклики с hh не собираются: hh не отвечает. Остальное работает.");
+  assert.equal(schemaNotices({ jobs: [RESP_OK] }).length, 0);
+  assert.equal(schemaNotices({ jobs: [] }).length, 0);
+  assert.equal(schemaNotices({ jobs: [{ ...RESP_DOWN, finished_at: null, ok: null }] }).length, 0);   // идёт сейчас
+  assert.equal(schemaNotices({ jobs: [{ ...RESP_DOWN, error: "нет доступа к откликам hh: сообщите администратору." }] })[0].text,
+    "Отклики с hh не собираются: нет доступа к откликам hh: сообщите администратору. Остальное работает.");
+  assert.equal(schemaNotices({ jobs: [{ ...RESP_DOWN, error: null }] })[0].text, "Отклики с hh не собираются. Остальное работает.");
 });

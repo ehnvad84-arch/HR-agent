@@ -1,5 +1,5 @@
 // Адрес экрана хранится в хэше: «Назад» и F5 возвращают на тот же экран.
-//   #/today   #/person/<id>   #/base?vacancy=3   #/vacancy/<id>/funnel   #/funnel/stages
+//   #/today   #/person/<id>   #/base?vacancy=3   #/vacancy/<id>/funnel   #/funnel/stages   #/hh-bookmark   #/add-hh?resume=<id>
 // Новый адрес — строка в ROUTES (и вкладка в screens/index.js).
 
 export const TAB_ORDER = ["today", "base", "vacancies", "profiles", "learn", "logs", "funnel", "arch"];
@@ -19,6 +19,8 @@ const ROUTES = [
   { name: "funnel", pattern: ["funnel"] },
   { name: "stages", pattern: ["funnel", "stages"] },
   { name: "arch", pattern: ["arch"] },
+  { name: "hh-bookmark", pattern: ["hh-bookmark"] },   // «Закладка для hh» (hh-integration S5), подсвечена «Вакансии»
+  { name: "add-hh", pattern: ["add-hh"] },   // #/add-hh?resume=<id>: добавление с hh (S6–S7), id резюме — в запросе
 ];
 const SAFE_ID = /^[\w-]+$/;
 

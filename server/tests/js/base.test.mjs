@@ -4,8 +4,8 @@ import test from "node:test";
 
 import { hashFor, parseHash } from "../../web/js/router.js";
 import {
-  COLUMNS, MY_COLUMN, apiRequest, ariaSort, canShowFit, columnTitle, filtersActive, fitAvailability, fitBarText, fitEmptyText, fitQuery, fitRoleTitle, nextSort, pageInfo, parseState,
-  similarityText, sourceTitle, vectorsPendingText, stateToQuery, tableColumns, whereTitle,
+  COLUMNS, MY_COLUMN, NAME_EMPTY, NAME_HINT, NAME_PLACEHOLDER, apiRequest, ariaSort, canShowFit, columnTitle, filtersActive, fitAvailability, fitBarText, fitEmptyText, fitQuery, fitRoleTitle, nextSort, pageInfo, parseState,
+  nameFoundText, nameRowInfo, pausedText, rowRole, similarityText, sourceTitle, vectorsPendingText, stateToQuery, tableColumns, whereTitle,
 } from "../../web/js/screens/base-model.js";
 
 test("колонки таблицы — как в прототипе, у каждой своё имя сортировки для API", () => {
@@ -16,7 +16,8 @@ test("колонки таблицы — как в прототипе, у каж�
 
 test("пустой адрес: вся база, по убыванию балла, первая страница", () => {
   assert.deepEqual(parseState({}), {
-    dept: "", city: "", role: "", score_min: "", where: "", source: "", sort: "score", dir: "desc", page: 0, q: "", vacancy: "", fit: "" });
+    dept: "", city: "", role: "", score_min: "", where: "", source: "", sort: "score", dir: "desc", page: 0, q: "", vacancy: "", fit: "",
+    by: "" });
 });
 
 test("адрес читается в состояние: фильтры, сортировка, страница, поиск", () => {
@@ -225,4 +226,82 @@ test("S10: подсказка поиска про резюме без векто
   assert.equal(vectorsPendingText(1), "Ещё 1 резюме не участвует в поиске по смыслу: векторы считаются ночью");
   assert.equal(vectorsPendingText(0), "");
   assert.equal(vectorsPendingText(undefined), "");
+});
+
+test("S9: должность на паузе — «Поиск по должности остановлен при закрытии «…» ДД.ММ. Включится с новой вакансией по должности»", () => {
+  assert.equal(pausedText({ vacancy_id: 7, title: "Менеджер по продажам", closed_at: "2026-12-08" }),
+    "Поиск по должности остановлен при закрытии «Менеджер по продажам» 08.12. Включится с новой вакансией по должности");
+  assert.equal(pausedText({ title: "Юрист", closed_at: "2026-12-08T10:00:00+03:00" }).includes("«Юрист» 08.12."), true);
+  assert.equal(pausedText({ title: "Юрист", closed_at: null }),
+    "Поиск по должности остановлен при закрытии «Юрист». Включится с новой вакансией по должности");
+  assert.equal(pausedText(null), "");
+});
+
+// ------------------------------------------------------------------ hh-integration S11: поиск по фамилии
+
+test("S11: «По фамилии» живёт в адресе (?by=name); другое значение — по смыслу", () => {
+  assert.equal(parseState({ by: "name" }).by, "name");
+  for (const bad of ["", "fio", "NAME", undefined]) assert.equal(parseState({ by: bad }).by, "");
+  assert.deepEqual(stateToQuery(parseState({ by: "name", q: "Иванов" })), { by: "name", q: "Иванов" });
+  assert.deepEqual(stateToQuery(parseState({})), {});
+  const link = hashFor("base", {}, stateToQuery(parseState({ by: "name", q: "Петров Иван" })));
+  assert.deepEqual(parseState(parseHash(link).query), parseState({ by: "name", q: "Петров Иван" }));
+});
+
+test("S11: запрос — /api/base?by=name&q=…; пробелы по краям не уходят, остальные фильтры и сортировка не уходят", () => {
+  const request = apiRequest(parseState({ by: "name", q: "  Ёлкин  ", city: "Томск", sort: "name", fit: "x", vacancy: "3" }));
+  assert.equal(request.kind, "name");
+  assert.equal(request.path, "/api/base");
+  assert.deepEqual(request.query, { by: "name", q: "Ёлкин" });
+});
+
+test("S11: пустой или короткий запрос — запроса к API нет, на экране подсказка", () => {
+  const empty = apiRequest(parseState({ by: "name" }));
+  assert.equal(empty.kind, "idle");
+  assert.equal(empty.text, NAME_HINT);
+  const short = apiRequest(parseState({ by: "name", q: " я " }));
+  assert.equal(short.kind, "idle");
+  assert.equal(short.text, "Введите не меньше 2 букв фамилии");
+  assert.equal(apiRequest(parseState({ by: "name", q: "Ян" })).kind, "name");
+});
+
+test("S11: тексты — плейсхолдер, пустая выдача, сколько нашли", () => {
+  assert.equal(NAME_PLACEHOLDER, "Фамилия или фамилия и имя");
+  // ревью m7: ищется и ФИО в любом полном резюме hh, не только у откликнувшихся и кандидатов
+  assert.equal(NAME_EMPTY, "Никого не нашли. Ищутся только люди, чьё ФИО известно порталу: из резюме hh, откликов и карточек кандидатов");
+  assert.equal(nameFoundText({ items: [1, 2, 3], total: 3 }), "Найдено по фамилии: 3");
+  assert.equal(nameFoundText({ items: new Array(50), total: 71 }), "Показано 50 из 71: уточните фамилию");
+  assert.equal(nameFoundText({ items: [], total: 0 }), "");
+});
+
+test("S11: «где сейчас» — этапы кандидата по вакансиям с пометкой «отклик hh» / «добавлен с hh»", () => {
+  const info = nameRowInfo({ person_id: 4, name: "Петров Иван", city: "Москва", title: "Инженер-электронщик", where: "candidate",
+    stages: [
+      { vacancy_id: 1, title: "Кладовщик", stage: "Собеседование", outcome: null, origin: "hh_response" },
+      { vacancy_id: 2, title: "Монтажник", stage: "Отбор резюме", outcome: "failed", origin: "hh_bookmark" },
+      { vacancy_id: 3, title: "Сборщик", stage: "Заявка", outcome: "refused", origin: null },
+      { vacancy_id: 4, title: "Инженер", stage: "Выход", outcome: "passed", origin: null }] });
+  assert.equal(info.sub, "Москва · Инженер-электронщик");
+  assert.deepEqual(info.lines, [
+    { text: "кандидат: «Кладовщик», этап «Собеседование»", origin: "hh_response" },
+    { text: "кандидат: «Монтажник», этап «Отбор резюме» · не прошёл", origin: "hh_bookmark" },
+    { text: "кандидат: «Сборщик», этап «Заявка» · отказался", origin: null },
+    { text: "кандидат: «Инженер», этап «Выход» · вышел на работу", origin: null }]);
+});
+
+test("S11: кандидат без вакансий и люди без карточки кандидата — «в базе»", () => {
+  assert.deepEqual(nameRowInfo({ where: "candidate", stages: [], city: null, title: null }),
+    { sub: "", lines: [{ text: "кандидат: ни в одной вакансии", origin: null }] });
+  assert.deepEqual(nameRowInfo({ where: "observed", stages: [], city: "Томск" }).lines, [{ text: "в базе", origin: null }]);
+  assert.deepEqual(nameRowInfo({ where: "watched" }).lines, [{ text: "в базе, ведётся особо", origin: null }]);
+  assert.deepEqual(nameRowInfo({ where: "dropped" }).lines, [{ text: "в базе, категорически нет", origin: null }]);
+});
+
+test("S10: из «Базы» досье получает должность только для «подходящих» (?vacancy=, ?fit=); иначе — лучший балл", () => {
+  const row = { person_id: 4, role_profile_id: 12 };
+  assert.equal(rowRole(parseState({ vacancy: "3" }), row), 12);
+  assert.equal(rowRole(parseState({ fit: "engineer" }), row), 12);
+  assert.equal(rowRole(parseState({}), row), null);
+  assert.equal(rowRole(parseState({ fit: "engineer" }), { person_id: 4 }), null);
+  assert.equal(rowRole(parseState({ by: "name", fit: "engineer" }), row), null);
 });

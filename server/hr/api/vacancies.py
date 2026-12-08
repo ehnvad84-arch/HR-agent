@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from .. import auth, scope, vacancies
 from ..clock import Clock
-from ..db import ConnFactory
+from ..db import ConnFactory, val
 from ..deps import get_clock, get_conn_factory
 
 router = APIRouter()
@@ -49,8 +49,10 @@ class VacancyIn(BaseModel):
 def create(body: VacancyIn, user: Editor, conn_factory: Conn):
     def go():
         with conn_factory() as conn:
+            resumed = vacancies.sourcing_paused(conn, body.role_profile_id)   # S9: тост «снова включён»
             return {"id": vacancies.create(conn, body.role_profile_id, body.title, user.id, body.headcount,
-                                           body.target_date, body.recruiter_id, body.hiring_manager_id)}
+                                           body.target_date, body.recruiter_id, body.hiring_manager_id),
+                    "sourcing_resumed": resumed}
     return _errors(go)
 
 
@@ -71,13 +73,16 @@ def defaults(role_profile_id: int, user: Editor, conn_factory: Conn):
 
 class CloseIn(BaseModel):
     comment: str
+    keep_sourcing: bool | None = None   # S9: обязателен у последней вакансии должности
 
 
 @router.post("/api/vacancy/{vacancy_id}/close")
 def close(vacancy_id: int, body: CloseIn, user: Editor, conn_factory: Conn, clock: Now):
     def go():
         with conn_factory() as conn:
-            return {"state": vacancies.close(conn, vacancy_id, body.comment, user.id, clock.now())}
+            state = vacancies.close(conn, vacancy_id, body.comment, user.id, clock.now(), body.keep_sourcing)
+            rp = val(conn, "SELECT role_profile_id FROM vacancy WHERE id = %s", (vacancy_id,))
+            return {"state": state, "sourcing": not vacancies.sourcing_paused(conn, rp)}
     return _errors(go)
 
 
@@ -85,5 +90,7 @@ def close(vacancy_id: int, body: CloseIn, user: Editor, conn_factory: Conn, cloc
 def reopen(vacancy_id: int, user: Editor, conn_factory: Conn, clock: Now):
     def go():
         with conn_factory() as conn:
-            return {"state": vacancies.reopen(conn, vacancy_id, user.id, clock.now())}
+            rp = val(conn, "SELECT role_profile_id FROM vacancy WHERE id = %s", (vacancy_id,))
+            resumed = rp is not None and vacancies.sourcing_paused(conn, rp)
+            return {"state": vacancies.reopen(conn, vacancy_id, user.id, clock.now()), "sourcing_resumed": resumed}
     return _errors(go)

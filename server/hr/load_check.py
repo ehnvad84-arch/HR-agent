@@ -24,9 +24,12 @@ MSK = ZoneInfo("Europe/Moscow")
 LOADS = {"collect_hh": "Загрузка резюме hh", "collect_hh_daily": "Загрузка резюме hh в 18:00",
          "collect_trudvsem": "Загрузка «Работы России»", "photos": "Загрузка фото"}
 # расписание (install_autostart.sh): задача, дни недели (0 — понедельник) или None — каждый день, час:минута МСК
-SCHEDULE = {"collect_hh_daily": (None, 18, 0), "collect_trudvsem": ({1}, 1, 0), "reembed_night": (None, 2, 30)}
-# названия в тревоге «не началась по расписанию»; итог прогона пишется только загрузкам (LOADS)
-TITLES = {**LOADS, "reembed_night": "Ночной пересчёт векторов"}
+# collect_hh_responses — первый такт рабочего дня по умолчаниям hh_responses_days и hh_responses_hours
+SCHEDULE = {"collect_hh_daily": (None, 18, 0), "collect_trudvsem": ({1}, 1, 0), "reembed_night": (None, 2, 30),
+            "collect_hh_responses": ({0, 1, 2, 3, 4}, 8, 0)}
+# названия в тревоге «не началась по расписанию»; итог прогона пишется только загрузкам (LOADS). Опрос откликов hh —
+# не в LOADS: иначе письмо после каждого опроса; свою тревогу он шлёт сам (hh_responses.collect_hh_responses)
+TITLES = {**LOADS, "reembed_night": "Ночной пересчёт векторов", "collect_hh_responses": "Отклики hh"}
 HR_ROLES = ["recruiter", "head_recruiter"]
 
 

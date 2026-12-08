@@ -404,9 +404,9 @@ class Run:
         self.check("S16 руководитель ОП отменяет", r.status_code == 200 and self.row_of("J", "v1") == "selected")
 
     def other_short(self) -> None:
-        """S7: «другое» с коротким комментарием — нельзя; затем отказ с причиной."""
-        r = self.mark("demo_rec1", "H", "v1", "refused", "other", "не подошло")
-        self.check("S7 «другое» короче 100 — 422", r.status_code == 422)
+        """S7: «другое» без комментария — нельзя (с v1.4.0 любой длины, hh-integration S8); затем отказ с причиной."""
+        r = self.mark("demo_rec1", "H", "v1", "refused", "other", " ")
+        self.check("S7 «другое» без комментария — 422", r.status_code == 422)
         ok(self.mark("demo_rec1", "H", "v1", "refused", "no_contact"), "H: не вышел на связь")
 
     def take_on_pause(self) -> None:
@@ -457,7 +457,8 @@ class Run:
         """S9: вышел в первый день → можно закрыть; рекрутер закрывает."""
         res = ok(self.mark("demo_rec2", "K", "v2", "passed"), "K: вышел")
         self.check("S9 вышел — можно закрыть", res["offer_close"] is True)
-        ok(self.desk.post("demo_rec2", f"/api/vacancy/{self.vac['v2']}/close", {"comment": CLOSE_COMMENT}),
+        ok(self.desk.post("demo_rec2", f"/api/vacancy/{self.vac['v2']}/close", {"comment": CLOSE_COMMENT,
+                                                                                 "keep_sourcing": True}),
            "закрытие")
 
     def after_close(self) -> None:

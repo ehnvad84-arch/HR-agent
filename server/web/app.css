@@ -92,7 +92,7 @@ code{font:.92em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:
 .seg button{font:inherit;font-size:14px;font-weight:500;border:0;background:transparent;color:var(--ink2);
   padding:7px 14px;border-radius:9px;cursor:pointer;white-space:nowrap;transition:.18s}
 .seg button:focus-visible{outline-offset:-2px}
-.seg button.on,.seg button[aria-selected="true"]{background:var(--card);color:var(--ink);font-weight:600;
+.seg button.on,.seg button[aria-selected="true"],.seg button[aria-pressed="true"]{background:var(--card);color:var(--ink);font-weight:600;
   box-shadow:0 1px 3px rgba(0,0,0,.12)}
 .seg .badge{display:inline-block;margin-left:6px;font-size:11px;font-weight:700;color:var(--muted)}
 .seg .badge:empty{display:none}
@@ -282,6 +282,8 @@ a.mini,button.mini{display:block}
 .mini .open:hover b{text-decoration:underline}
 .mini .namewrap{gap:8px}
 .mini span{display:block}
+.mini .chip{display:inline-block}   /* .mini span растянул бы чип на всю карточку (hh-integration S2) */
+.mini .chips{margin-top:6px}
 .mini[draggable="true"]{cursor:grab}
 button.b.sm{font-size:12.5px;padding:4px 12px;margin-top:8px}
 .stage h2.nm{margin:0}
@@ -406,6 +408,9 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.45);backdrop-filter:blur(3px)}
 .choice input{margin-top:4px;accent-color:var(--blue-ink)}
 .choice .t2{display:block;margin-top:2px}
 .choice:has(input:checked){background:var(--blue-tint)}
+.choice.off{opacity:.7;cursor:not-allowed}
+.hhlist{max-height:min(46vh,420px);overflow:auto;padding:4px;margin:4px -4px 0}   /* кнопки окна «Вакансия на hh» всегда на виду */
+.hhline .chip{display:inline-block;vertical-align:baseline}
 .choice:has(:focus-visible){outline:2px solid var(--blue-ink);outline-offset:2px}
 .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:var(--card);
   color:var(--ink);padding:12px 18px;border-radius:14px;box-shadow:0 10px 30px rgba(0,0,0,.3);
@@ -723,3 +728,48 @@ table.compare td.out{color:var(--muted)}
 table.compare tfoot th{text-align:left;font-weight:700;position:sticky;left:0;background:var(--card)}
 table.compare tfoot td.total{font-weight:700}
 @media (max-width:720px){.filters2{flex-direction:column;align-items:stretch}.filters2 .field{min-width:0}}
+
+/* hh-integration S3: выбор нескольких людей на этапе и общий итог */
+.mini .pickrow{display:flex;gap:8px;align-items:flex-start}
+.mini .pickrow .open{flex:1;min-width:0}
+.mini .pickrow input.pick{flex:none;width:18px;height:18px;margin:2px 0 0;accent-color:var(--blue-ink);cursor:pointer}
+.mini.picked{background:var(--blue-tint)}
+.pickallrow{display:flex;gap:8px;align-items:center;margin-top:10px;font-size:13px;color:var(--muted);cursor:pointer;width:max-content}
+.pickallrow input{width:18px;height:18px;margin:0;accent-color:var(--blue-ink);cursor:pointer}
+.pickallrow:has(:focus-visible),.mini:has(input.pick:focus-visible){outline:2px solid var(--blue-ink);outline-offset:2px}
+.selbar{position:sticky;bottom:0;z-index:2;display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px -6px -8px;padding:10px 12px;
+  background:var(--card);border-top:1px solid var(--sep);border-radius:0 0 var(--r) var(--r);box-shadow:0 -6px 14px rgba(0,0,0,.06)}
+.selbar[hidden]{display:none}
+.selbar .seltext{font-weight:600;margin-right:auto}
+
+/* --------------------------------- закладка для hh и добавление с hh (hh-integration S5–S7) --------------------------------- */
+a.b{display:inline-block;font:inherit;font-size:14.5px;font-weight:550;padding:8px 16px;border-radius:999px;background:var(--card2);color:var(--ink);text-decoration:none}
+a.b.fill{background:var(--green-ink);color:var(--on-fill)}
+a.b:focus-visible{outline:2px solid var(--blue-ink);outline-offset:2px}
+.bookrow{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:6px}
+a.bookmark{cursor:grab;padding:11px 22px;font-size:16px;user-select:none}
+a.bookmark:active{cursor:grabbing}
+.bookhint{min-height:1.4em;margin:6px 0 10px;color:var(--ink2)}
+.booksteps{margin:8px 0 14px;padding-left:22px;display:grid;gap:4px}
+.bookpic{margin:0 0 14px;padding:10px 14px;background:var(--card2);border-radius:12px;font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--ink2);overflow:auto;white-space:pre}
+.bookcopy{margin-top:12px}
+.bookcopy summary{cursor:pointer;color:var(--blue-ink)}
+.bookfallback{margin-top:8px}
+.bookaddr{width:100%;box-sizing:border-box;font:12.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.hhknown{align-items:center;gap:16px}
+.hhknown .summary{max-height:none}
+.note:focus-visible{outline:2px solid var(--blue-ink);outline-offset:2px}
+.errorcard:focus-visible{outline:2px solid var(--blue-ink);outline-offset:2px}
+.note.flush{margin-bottom:0}
+
+/* --------------------------------- досье по месту открытия и поиск по фамилии (hh-integration S10, S11) --------------------------------- */
+.tools .seg{margin:0}
+.seg button:focus-visible{outline:2px solid var(--blue-ink)}
+details.others>summary{font-weight:600;font-size:15px;padding:2px 0}
+details.others>summary:focus-visible,details.other>summary:focus-visible{outline:2px solid var(--blue-ink);outline-offset:2px;border-radius:6px}
+details.others[open]>summary{margin-bottom:2px}
+details.other{border-top:.5px solid var(--sep);padding-top:8px}
+details.other>summary{padding:4px 0 8px;font-weight:550}
+details.other[open]>summary{color:var(--ink)}
+details.other>.card{box-shadow:none;border:.5px solid var(--sep);margin-bottom:8px}
+.li .sub .chip{margin-left:4px}

@@ -151,7 +151,8 @@ def test_s11_term_without_pauses_and_closed_gap(conn, prof, people):
     rep = funnel_report.vacancy_report(conn, vid, today=TODAY)
     # 01.09 → 23.11 = 83 дня; паузы: 5 + 10 + открытая с 20.11 — 3
     assert (rep["days"], rep["paused_days"]) == (65, 18)
-    vacancies.close(conn, vid, OTHER_100 * 2, people["rec"], datetime(2026, 11, 21, 9, 0, tzinfo=UTC))
+    vacancies.close(conn, vid, OTHER_100 * 2, people["rec"], datetime(2026, 11, 21, 9, 0, tzinfo=UTC),
+                    keep_sourcing=True)
     rep = funnel_report.vacancy_report(conn, vid, today=TODAY)
     assert rep["closed_at"] == date(2026, 11, 21)
     assert (rep["days"], rep["paused_days"]) == (65, 16)                 # 81 день до закрытия, паузы 5 + 10 + 1

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Автозапуск на время проб (T35, S43): база, портал и ежедневный сбор hh в 18:00 по Москве.
 # Запускает человек один раз:  bash ~/projects/HR-agent/server/scripts/install_autostart.sh
-# Службы — systemd пользователя (без root): ruware-pg, ruware-portal, таймеры ruware-hh-daily и ruware-trudvsem.
+# Службы — systemd пользователя (без root): ruware-pg, ruware-portal, таймеры ruware-hh-daily, ruware-trudvsem,
+# ruware-hh-responses (отклики hh раз в 15 минут; часы, дни и частоту опроса задают настройки hh_responses_*).
 # Ключи читаются из server/.env и ~/.config/ruware-hr/session_key при старте службы, в файлы служб не копируются.
 # Убрать всё:  systemctl --user disable --now ruware-pg ruware-portal ruware-hh-daily.timer ruware-trudvsem.timer \
-#               ruware-load-watchdog.timer ruware-feedback-week.timer ruware-staff-sync.timer ruware-reembed-night.timer
+#               ruware-load-watchdog.timer ruware-feedback-week.timer ruware-staff-sync.timer ruware-reembed-night.timer \
+#               ruware-hh-responses.timer
 set -euo pipefail
 
 APP="$HOME/projects/HR-agent/server"
@@ -184,6 +186,31 @@ Persistent=false
 WantedBy=timers.target
 EOF
 
+cat > "$UNITS/ruware-hh-responses.service" <<EOF
+[Unit]
+Description=Рувер: отклики и приглашения hh по связанным вакансиям — в воронку
+After=ruware-pg.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=$APP
+ExecStart=/bin/bash -c '$ENV_LOAD; exec .venv/bin/python -m hr.cli run collect_hh_responses'
+EOF
+
+cat > "$UNITS/ruware-hh-responses.timer" <<EOF
+[Unit]
+Description=Рувер: отклики hh — такт раз в 15 минут (вне часов и дней опроса задача выходит без запросов)
+
+[Timer]
+OnCalendar=*:0/15
+AccuracySec=1s
+# пропущенные такты не догоняем: следующий опрос сам доберёт отклики от курсора
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+EOF
+
 # то, что сейчас запущено вручную, уступает службам
 "$PG/bin/pg_ctl" -D "$DATA" status >/dev/null 2>&1 && "$PG/bin/pg_ctl" -D "$DATA" stop -m fast || true
 pkill -f "uvicorn hr.main:app --host 127.0.0.1 --port 8000" || true
@@ -191,7 +218,8 @@ sleep 2
 
 systemctl --user daemon-reload
 systemctl --user enable --now ruware-pg.service ruware-portal.service ruware-hh-daily.timer ruware-trudvsem.timer \
-    ruware-load-watchdog.timer ruware-feedback-week.timer ruware-staff-sync.timer ruware-reembed-night.timer
+    ruware-load-watchdog.timer ruware-feedback-week.timer ruware-staff-sync.timer ruware-reembed-night.timer \
+    ruware-hh-responses.timer
 # без входа в систему службы пользователя не живут после перезагрузки — включаем «linger»
 loginctl enable-linger "$USER" || echo "Не удалось включить linger: выполните  sudo loginctl enable-linger $USER"
 
@@ -199,5 +227,5 @@ sleep 5
 echo
 systemctl --user --no-pager status ruware-pg.service ruware-portal.service | grep -E "●|Active:"
 systemctl --user --no-pager list-timers ruware-hh-daily.timer ruware-trudvsem.timer ruware-load-watchdog.timer \
-    ruware-feedback-week.timer | head -6
+    ruware-feedback-week.timer ruware-hh-responses.timer | head -7
 curl -s -o /dev/null -w "Портал отвечает: HTTP %{http_code}\n" http://127.0.0.1:8000/ || echo "Портал пока не отвечает — подождите 10 секунд и проверьте снова"

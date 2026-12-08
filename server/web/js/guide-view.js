@@ -1,7 +1,7 @@
 // Блок «Как работает портал» на «Схеме» (S19): всегда раскрыт (решение человека 2026-10-30). Текст и таблица прав — guide.js.
 // Что человеку доступно, решают его права из /api/me.permissions (session.can); подсвечивается его роль в таблице.
 import { h } from "./dom.js";
-import { CAN, CANNOT, RULES, SECTIONS, myRights, rightsTable, versionLine } from "./guide.js";
+import { BOOKMARK_HASH, CAN, CANNOT, RULES, SECTIONS, myRights, rightsTable, versionLine } from "./guide.js";
 import { ROLE_TITLES } from "./nav-model.js";
 
 const list = (items) => h("ul.guidelist", items.map((text) => h("li", text)));
@@ -41,6 +41,7 @@ export function guideBlock(session, { api = null, signal } = {}) {
       h("h3", section("what").title), section("what").paragraphs.map((text) => h("p", text)),
       h("h3", section("roles").title), mine, rolesTable,
       h("h3", section("rules").title), list(RULES),
+      session.can("person.take") ? h("p.t2", "Как поставить закладку «В портал»: ", h("a", { href: BOOKMARK_HASH }, "Закладка для hh")) : null,
       h("h3", section("can").title),
       h("div.split", h("div", h("div", { style: "font-weight:650" }, "Умеет"), list(CAN)), h("div", h("div", { style: "font-weight:650" }, "Не умеет"), list(CANNOT))),
       versionRow(api, signal)));

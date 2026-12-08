@@ -4,8 +4,8 @@ import { countChars } from "../decisions-model.js";
 import { plural } from "../format.js";
 import { localIso, nextStage } from "./funnel-model.js";
 
-/** Порог комментария «Другое», пока справочник не загружен; рабочий — otherMin(GET /api/stages) из settings.stage_fail_other_min. */
-export const OTHER_MIN = 100;
+/** Порог комментария «Другое», пока справочник не загружен: обязателен, но без минимума (S8); рабочий — otherMin(GET /api/stages) из settings.stage_fail_other_min. */
+export const OTHER_MIN = 1;
 
 /** Порог «Другое» из справочника сервера (GET /api/stages → other_min); нет числа — по умолчанию. */
 export function otherMin(library) {
@@ -71,14 +71,23 @@ export function buildMark({ slot, outcome, reason = "", comment = "", when = "",
   }
   const code = fixedReason && outcome === "refused" ? fixedReason : reason;
   if (!code) return { ok: false, error: "Выберите причину" };
-  if (code === "other" && countChars(text) < min) return { ok: false, error: `Опишите причину: комментарий не короче ${min} знаков` };
+  if (code === "other" && countChars(text) < min) {
+    return { ok: false, error: min <= 1 ? "Опишите причину: комментарий обязателен" : `Опишите причину: комментарий не короче ${min} знаков` };
+  }
+  if (code === "other" && !text) return { ok: false, error: "Опишите причину: комментарий обязателен" };   // порог 0 — комментарий всё равно нужен
   payload.reason = code;
   if (text) payload.comment = text;
   return { ok: true, payload };
 }
 
-/** Счётчик под комментарием «Другое»: «0 из 100 знаков». */
-export const otherCounter = (text, min = OTHER_MIN) => `${countChars(text)} из ${min} знаков`;
+/** Счётчик под комментарием «Другое»: «0 из 100 знаков»; без минимума (порог 1 и меньше) — «N знаков», без «из 1». */
+export function otherCounter(text, min = OTHER_MIN) {
+  const count = countChars(text);
+  return min <= 1 ? `${count} ${plural(count, "знак", "знака", "знаков")}` : `${count} из ${min} знаков`;
+}
+
+/** Подпись поля «Комментарий» при «Другое»: обязателен, от порога — только если он больше одного знака. */
+export const otherLabel = (min = OTHER_MIN) => (min <= 1 ? "Комментарий (обязательно)" : `Комментарий (обязательно, от ${min} знаков)`);
 
 /** «Итог сохранён: Анна С. — на этапе „Интервью“». */
 export function markToast({ name, outcome, nextTitle = "" }) {

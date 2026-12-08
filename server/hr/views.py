@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 import psycopg
 
-from .db import rows, setting
+from .db import one, rows, setting
 
 # Граница «сегодня и завтра» — по московскому времени: рабочее место в одной таймзоне
 TZ = "Europe/Moscow"
@@ -54,6 +54,26 @@ def _card(c: dict | None) -> dict:
             "summary": summary}
 
 
+def _paused(conn: psycopg.Connection) -> dict[str, dict]:
+    from .profiles import paused  # profiles → pipeline → alerts: импорт здесь, без цикла
+    return paused(conn)
+
+
+def _paused_codes(conn: psycopg.Connection) -> set[str]:
+    return set(_paused(conn))
+
+
+def _signal_focus(signals: list[dict]) -> None:
+    """hh-integration S10: досье из сигнала открывается по должности сигнала, у человека с сигналами по
+    нескольким должностям — по той, где match.score больше (список уже отсортирован по баллу)."""
+    best: dict[int, int | None] = {}
+    for r in signals:
+        if r["role_profile_id"] is not None and best.get(r["person_id"]) is None:
+            best[r["person_id"]] = r["role_profile_id"]
+    for r in signals:
+        r["focus_role_profile_id"] = best.get(r["person_id"])
+
+
 def today(conn: psycopg.Connection, now: datetime) -> dict:
     """S4, S5, S36, S37: сигналы, подтверждения, зависшие, встречи на сегодня и завтра."""
     limit = int(setting(conn, "daily_cards_limit", 12))
@@ -63,9 +83,9 @@ def today(conn: psycopg.Connection, now: datetime) -> dict:
         FROM alert a
         LEFT JOIN role_profile rp ON rp.id = a.role_profile_id
         LEFT JOIN match m ON m.person_id = a.person_id AND m.role_profile_id = a.role_profile_id
-        WHERE a.state = 'new'
+        WHERE a.state = 'new' AND (rp.code IS NULL OR rp.code <> ALL(%s))     -- hh-integration S9: не на паузе
         ORDER BY m.score DESC NULLS LAST, a.created_at DESC
-        LIMIT %s""", (limit,))
+        LIMIT %s""", (sorted(_paused_codes(conn)), limit))
     actions = rows(conn, """
         SELECT q.id AS action_id, q.kind::text AS kind, q.person_id, q.candidate_id, q.vacancy_id, q.proposed_at,
                v.title AS vacancy_title
@@ -104,6 +124,7 @@ def today(conn: psycopg.Connection, now: datetime) -> dict:
         WHERE i.scheduled_at >= (%s::timestamp AT TIME ZONE %s) AND i.scheduled_at < (%s::timestamp AT TIME ZONE %s)
           AND i.result IS NULL
         ORDER BY i.scheduled_at""", (day0, TZ, day0 + timedelta(days=2), TZ))
+    _signal_focus(signals)
     people = cards(conn, [r["person_id"] for r in signals + actions + stalled + meetings])
     for r in signals + actions + stalled + meetings:
         r.update(_card(people.get(r["person_id"])))
@@ -129,11 +150,12 @@ def manager_today(conn: psycopg.Connection, sc, now: datetime) -> dict:
         FROM alert a
         JOIN role_profile rp ON rp.id = a.role_profile_id
         LEFT JOIN match m ON m.person_id = a.person_id AND m.role_profile_id = a.role_profile_id
-        WHERE a.state = 'new' AND rp.code = ANY(%s)
+        WHERE a.state = 'new' AND rp.code = ANY(%s) AND rp.code <> ALL(%s)   -- hh-integration S9
         ORDER BY m.score DESC NULLS LAST, a.created_at DESC
-        LIMIT %s""", (list(sc.codes), limit))
+        LIMIT %s""", (list(sc.codes), sorted(_paused_codes(conn)), limit))
     floor = int(setting(conn, "watch_threshold", 60))
     vacancies = rows(conn, _MANAGER_VACANCIES.replace("(CURRENT)", f"({CURRENT})"), (floor, list(sc.vacancies)))
+    _signal_focus(signals)
     people = cards(conn, [r["person_id"] for r in signals])
     for r in signals:
         r.update(_card(people.get(r["person_id"])))
@@ -146,6 +168,8 @@ def for_manager(d: dict, sc) -> dict:
     почта и ссылки скрыты — через них выходят на человека в обход отдела персонала."""
     from .learning import strip_contacts
     d["matches"] = [m for m in d["matches"] if sc.code_ok(m["role_code"])]
+    if d.get("focus") and not sc.code_ok(d["focus"]["role_code"]):
+        d["focus"] = None
     for o in d["observations"]:
         o.pop("url", None)
         if o.get("about"):
@@ -171,16 +195,37 @@ def _experience(raw: dict) -> list[dict]:
     return out
 
 
-def dossier(conn: psycopg.Connection, person_id: int, full: bool = True) -> dict | None:
-    """S6: карточка, баллы с разбором, резюме по источникам; full — ещё версии, следы в сети, решения."""
+_MATCHES = """
+    SELECT m.role_profile_id, rp.title AS role_title, rp.code AS role_code, m.profile_version, m.score,
+           m.features, m.explanation, m.model, m.scored_at
+    FROM match m JOIN role_profile rp ON rp.id = m.role_profile_id
+    WHERE m.person_id = %s AND rp.id IN (CURRENT)"""
+
+
+def _focus(conn: psycopg.Connection, person_id: int, role_profile_id: int) -> dict | None:
+    """hh-integration S10: должность из адреса — по действующей версии её кода, даже не засчитанная."""
+    rp = one(conn, """SELECT x.id, x.title, x.code FROM role_profile r
+                      JOIN role_profile x ON x.code = r.code AND x.id IN (CURRENT) WHERE r.id = %s""".replace(
+        "(CURRENT)", f"({CURRENT})"), (role_profile_id,))
+    if not rp:
+        return None
+    m = one(conn, _MATCHES.replace("(CURRENT)", f"({CURRENT})") + " AND rp.id = %s", (person_id, rp["id"]))
+    m = m or {"role_profile_id": rp["id"], "role_title": rp["title"], "role_code": rp["code"], "profile_version": None,
+              "score": None, "features": {}, "explanation": None, "model": None, "scored_at": None}
+    m["counted"] = m["score"] is not None and "_no_core" not in m["features"]
+    return m
+
+
+def dossier(conn: psycopg.Connection, person_id: int, full: bool = True,
+            role_profile_id: int | None = None) -> dict | None:
+    """S6: карточка, баллы с разбором, резюме по источникам; full — ещё версии, следы в сети, решения.
+    hh-integration S10: баллы — только действующих версий профилей и засчитанные; role_profile_id — должность,
+    откуда открыли (focus, counted=false у не засчитанной)."""
     card = cards(conn, [person_id]).get(person_id)
     if not card:
         return None
-    matches = rows(conn, """
-        SELECT m.role_profile_id, rp.title AS role_title, rp.code AS role_code, m.profile_version, m.score,
-               m.features, m.explanation, m.model, m.scored_at
-        FROM match m JOIN role_profile rp ON rp.id = m.role_profile_id
-        WHERE m.person_id = %s ORDER BY m.score DESC""", (person_id,))
+    matches = rows(conn, _MATCHES.replace("(CURRENT)", f"({CURRENT})")
+                   + " AND NOT m.features ? '_no_core' ORDER BY m.score DESC", (person_id,))
     obs = rows(conn, """
         SELECT o.id, s.code AS source, s.title AS source_title, o.url, o.title, o.city, o.employer_current,
                o.employers, o.skills, o.exp_years, o.avg_tenure_months, o.salary_expect, o.relocation_ready,
@@ -201,7 +246,8 @@ def dossier(conn: psycopg.Connection, person_id: int, full: bool = True) -> dict
             SELECT c.id, c.status::text AS status, c.created_at, c.last_contact_at,
                    EXISTS (SELECT 1 FROM contact k WHERE k.candidate_id = c.id) AS contact_opened
             FROM candidate c WHERE c.id = %s""", (card["candidate_id"],))[0]
-    out = {"person": card, "matches": matches, "observations": obs, "events": events, "candidate": cand}
+    out = {"person": card, "matches": matches, "observations": obs, "events": events, "candidate": cand,
+           "focus": _focus(conn, person_id, role_profile_id) if role_profile_id else None}
     if full:
         out["versions"] = rows(conn, """
             SELECT v.observation_id, v.captured_at, v.diff FROM obs_version v
@@ -237,6 +283,7 @@ WITH best AS (
     FROM match m JOIN role_profile rp ON rp.id = m.role_profile_id JOIN department d ON d.id = rp.department_id
     WHERE (%(code)s::text IS NULL OR rp.code = %(code)s) AND rp.id IN (CURRENT)
       AND (%(codes)s::text[] IS NULL OR rp.code = ANY(%(codes)s))
+      AND (%(code)s::text IS NOT NULL OR rp.code <> ALL(%(paused)s))      -- S9: без fit — не на паузе
     ORDER BY m.person_id, m.score DESC
 ), people AS (
     SELECT p.id AS person_id, p.label, p.city, p.last_event_at AS updated, p.candidate_id,
@@ -256,6 +303,15 @@ WITH best AS (
     WHERE (%(code)s::text IS NULL OR (p.watch <> 'dropped' AND NOT EXISTS (
             SELECT 1 FROM decision_log dl JOIN role_profile x ON x.id = dl.role_profile_id
             WHERE dl.person_id = p.id AND dl.kind = 'reject' AND x.code = %(code)s)))
+      -- hh-integration S9: без fit не показываем людей по должностям на паузе — прошедших порог только по ним;
+      -- кандидаты остаются
+      AND (%(code)s::text IS NOT NULL OR p.candidate_id IS NOT NULL OR cardinality(%(paused)s::text[]) = 0
+           OR NOT EXISTS (SELECT 1 FROM match m JOIN role_profile x ON x.id = m.role_profile_id
+                          WHERE m.person_id = p.id AND x.id IN (CURRENT) AND x.code = ANY(%(paused)s)
+                            AND m.score >= %(floor)s)
+           OR EXISTS (SELECT 1 FROM match m JOIN role_profile x ON x.id = m.role_profile_id
+                      WHERE m.person_id = p.id AND x.id IN (CURRENT) AND x.code <> ALL(%(paused)s)
+                        AND m.score >= %(floor)s))
 )
 SELECT *, count(*) OVER () AS total FROM people
 WHERE (%(dept)s::text IS NULL OR dept_code = %(dept)s OR dept = %(dept)s)
@@ -268,10 +324,90 @@ ORDER BY {order} {dir} NULLS LAST, person_id
 LIMIT %(limit)s OFFSET %(offset)s"""
 
 
+class BadQuery(ValueError):
+    """Запрос поиска по фамилии не годится: текст — для экрана."""
+
+
+QUERY_MAX = 300   # знаков в запросе поиска по фамилии, как у поиска по смыслу
+
+# hh-integration S11: ФИО — только уже хранимое: кандидат (без обезличенных) и имя в ответе площадки.
+# Предфильтр — самое длинное слово через те же функции, что индексы 014 (иначе индекс не подойдёт), все слова —
+# ILIKE в одной строке ФИО, порядок слов любой.
+BY_NAME_SQL = """
+WITH hit AS (
+    SELECT c.person_id FROM candidate c
+    WHERE c.anonymized_at IS NULL
+      AND ops.fio_norm(c.fio) ILIKE %(key)s AND ops.fio_norm(c.fio) ILIKE ALL(%(words)s)
+    UNION
+    SELECT o.person_id FROM observation o
+    WHERE o.raw ? 'last_name'
+      AND ops.hh_raw_fio(o.raw) ILIKE %(key)s AND ops.hh_raw_fio(o.raw) ILIKE ALL(%(words)s)
+)
+SELECT p.id AS person_id, p.candidate_id,
+       CASE WHEN p.candidate_id IS NOT NULL THEN 'candidate' ELSE p.watch::text END AS where_,
+       coalesce(c.fio, (SELECT nullif(btrim(concat_ws(' ', o.raw->>'last_name', o.raw->>'first_name')), '')
+                        FROM observation o WHERE o.person_id = p.id ORDER BY o.last_seen DESC LIMIT 1)) AS name,
+       (SELECT o.title FROM observation o WHERE o.person_id = p.id ORDER BY o.last_seen DESC LIMIT 1) AS title,
+       count(*) OVER () AS total
+FROM hit JOIN person p ON p.id = hit.person_id LEFT JOIN candidate c ON c.id = p.candidate_id
+WHERE c.anonymized_at IS NULL           -- обезличенного не находим и по имени в резюме
+ORDER BY p.candidate_id IS NULL, name, p.id
+LIMIT %(limit)s"""
+
+_STAGES = """
+SELECT DISTINCT ON (cs.candidate_id, cs.vacancy_id) cs.candidate_id, cs.vacancy_id, v.title,
+       coalesce(i.label, s.title) AS stage, cs.outcome::text AS outcome, cv.origin
+FROM ops.candidate_stage cs JOIN vacancy v ON v.id = cs.vacancy_id JOIN ops.stage s ON s.id = cs.stage_id
+LEFT JOIN ops.candidate_vacancy cv ON cv.candidate_id = cs.candidate_id AND cv.vacancy_id = cs.vacancy_id
+LEFT JOIN LATERAL (SELECT si.label FROM ops.stage_set_item si JOIN ops.stage_set ss ON ss.id = si.set_id
+                   WHERE ss.vacancy_id = cs.vacancy_id AND ss.state = 'approved' AND si.slot = cs.slot
+                   ORDER BY ss.version DESC LIMIT 1) i ON true
+WHERE cs.candidate_id = ANY(%s) AND cs.cancelled_at IS NULL
+ORDER BY cs.candidate_id, cs.vacancy_id, cs.entered_at DESC, cs.id DESC"""
+
+
+def _like(word: str) -> str:
+    return "%" + word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def by_name_params(conn: psycopg.Connection, q: str | None) -> dict:
+    """Слова запроса с ё = е; короче fio_search_min_len или длиннее QUERY_MAX — BadQuery."""
+    q = q or ""
+    words = q.translate(str.maketrans("Ёё", "Ее")).split()
+    least = int(setting(conn, "fio_search_min_len", 2))
+    if len(" ".join(words)) < least:
+        raise BadQuery(f"Введите не меньше {least} букв фамилии")
+    if len(q) > QUERY_MAX:
+        raise BadQuery(f"Запрос длиннее {QUERY_MAX} знаков — сократите его")
+    return {"key": _like(max(words, key=len)), "words": [_like(w) for w in words],
+            "limit": int(setting(conn, "base_page_size", 50))}
+
+
+def by_name(conn: psycopg.Connection, q: str | None) -> dict:
+    """hh-integration S11: «База» по фамилии (и имени). Где сейчас — where и этапы кандидата по вакансиям
+    (origin hh_response — «отклик hh»). Без контактов, как карточка."""
+    found = rows(conn, BY_NAME_SQL, by_name_params(conn, q))
+    total = found[0]["total"] if found else 0
+    info = cards(conn, [r["person_id"] for r in found])
+    funnel: dict[int, list] = {}
+    cids = [r["candidate_id"] for r in found if r["candidate_id"]]
+    for s in rows(conn, _STAGES, (cids,)) if cids else []:
+        funnel.setdefault(s.pop("candidate_id"), []).append(s)
+    items = []
+    for r in found:
+        card = _card(info.get(r["person_id"]))
+        items.append({"person_id": r["person_id"], **card, "title": r["title"],
+                      "where": r["where_"], "stages": funnel.get(r["candidate_id"], [])})
+    return {"items": items, "total": total}
+
+
 def base(conn: psycopg.Connection, *, dept=None, city=None, role=None, score_min=None, where=None, source=None,
-         sort="score", direction="desc", page=0, role_code=None, codes=None, me=None) -> dict:
+         sort="score", direction="desc", page=0, role_code=None, codes=None, me=None, q=None, by=None) -> dict:
     """S19, S22: таблица людей. Сортировка — только по колонкам из SORTS (имя колонки в SQL не из запроса).
-    role_code — подходящие к вакансии: только оценки по этому профилю, без «не наш» по нему и без dropped."""
+    role_code — подходящие к вакансии: только оценки по этому профилю, без «не наш» по нему и без dropped.
+    by='name' — поиск по фамилии (hh-integration S11), остальные фильтры не участвуют."""
+    if by == "name":
+        return by_name(conn, q)
     if sort not in SORTS or direction not in ("asc", "desc"):
         raise ValueError("сортировка")
     size = int(setting(conn, "base_page_size", 50))
@@ -279,15 +415,20 @@ def base(conn: psycopg.Connection, *, dept=None, city=None, role=None, score_min
     sql = _BASE.replace("(CURRENT)", f"({CURRENT})").format(join="JOIN" if role_code or codes is not None
                                                              else "LEFT JOIN",
                                                              order=SORTS[sort], dir=direction)
+    stopped = _paused(conn)
     items = rows(conn, sql, {"code": role_code, "codes": list(codes) if codes is not None else None,
                              "me": me, "dept": dept, "city": city, "role": role, "score_min": score_min,
-                             "where": where, "source": source, "limit": size, "offset": max(page, 0) * size})
+                             "where": where, "source": source, "limit": size, "offset": max(page, 0) * size,
+                             "paused": sorted(stopped), "floor": int(setting(conn, "watch_threshold", 60))})
     total = items[0]["total"] if items else 0
     for r in items:
         r.pop("total")
         r["where"] = r.pop("where_")
         r["sources"] = list(r["sources"] or [])
-    return {"items": items, "total": total, "page": page, "page_size": size}
+    out = {"items": items, "total": total, "page": page, "page_size": size}
+    if role_code and role_code in stopped:
+        out["paused"] = stopped[role_code]      # S9: «Поиск по должности остановлен при закрытии «…» ДД.ММ»
+    return out
 
 
 def schema(conn: psycopg.Connection) -> dict:

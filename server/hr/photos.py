@@ -15,6 +15,7 @@ from PIL import Image
 
 from .clock import SYSTEM, Clock
 from .db import ConnFactory, rows, run, setting
+from .hh import pass_gate
 from .http import RateLimiter, client
 from .jobs import JobStats
 
@@ -103,7 +104,7 @@ def fetch_photos(conn_factory: ConnFactory, *, http: httpx.Client | None = None,
                     (o["id"], MAX_ATTEMPTS, MAX_ATTEMPTS))
             stats.skipped += 1
             continue
-        limiter.wait("hh")
+        pass_gate(conn_factory, limiter)   # общий шлюз к hh на все процессы (AD-9)
         try:
             data = compress(_download(http, url), limit)
         except (httpx.HTTPError, ValueError, OSError, Image.DecompressionBombError) as e:

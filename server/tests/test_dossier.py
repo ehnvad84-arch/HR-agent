@@ -57,3 +57,66 @@ def test_hiring_manager_view_is_audited(conn, clock, api):
     c2, _, uid2 = api("head_recruiter")
     c2.get(f"/api/person/{pid}")
     assert db.val(conn, "SELECT count(*) FROM audit_log WHERE user_id = %s", (uid2,)) == 0
+
+
+def ingest(conn, clock):
+    it = hh_item()
+    return process(conn, source(conn, "hh"), normalize("hh", it), it, clock.now()).person_id
+
+
+def accountant(conn, **kw):
+    return profile(conn, code="accountant", title="Главный бухгалтер", dept="fin",
+                   keywords=["1С", "НДС", "МСФО"], donor_companies=[], **kw)
+
+
+def test_s10_dossier_without_no_core_and_old_versions(conn, clock, api):
+    """hh-integration S10: в досье — только действующие версии профилей и без не засчитанных (_no_core)."""
+    old = profile(conn, version="1.0")
+    acc = accountant(conn)
+    pid = ingest(conn, clock)
+    cur = profile(conn, version="1.1")
+    from hr.pipeline import rescore_person
+    rescore_person(conn, pid)
+    assert db.val(conn, "SELECT count(*) FROM match WHERE person_id = %s AND role_profile_id = %s",
+                  (pid, old["id"])) == 1
+    assert "_no_core" in db.val(conn, "SELECT features FROM match WHERE person_id = %s AND role_profile_id = %s",
+                                (pid, acc["id"]))
+    c, _, _ = api()
+    d = c.get(f"/api/person/{pid}/dossier").json()
+    assert [m["role_profile_id"] for m in d["matches"]] == [cur["id"]]
+    assert d["focus"] is None
+
+
+def test_s10_dossier_focus_from_address_even_not_counted(conn, clock, api):
+    eng = profile(conn)
+    acc = accountant(conn)
+    pid = ingest(conn, clock)
+    c, _, _ = api()
+    f = c.get(f"/api/person/{pid}/dossier", params={"role_profile_id": eng["id"]}).json()["focus"]
+    assert f["role_profile_id"] == eng["id"] and f["counted"] is True and f["score"] > 0 and f["features"]
+    f = c.get(f"/api/person/{pid}/dossier", params={"role_profile_id": acc["id"]}).json()["focus"]
+    assert f["role_profile_id"] == acc["id"] and f["counted"] is False and f["role_title"] == "Главный бухгалтер"
+    assert "_no_core" in f["features"]
+    assert c.get(f"/api/person/{pid}/dossier", params={"role_profile_id": 999999}).json()["focus"] is None
+
+
+def test_s10_dossier_focus_old_version_means_current(conn, clock, api):
+    """Ссылка из вакансии несёт версию профиля на момент открытия — фокус по действующей версии должности."""
+    old = profile(conn, version="1.0")
+    pid = ingest(conn, clock)
+    cur = profile(conn, version="1.1")
+    from hr.pipeline import rescore_person
+    rescore_person(conn, pid)
+    c, _, _ = api()
+    f = c.get(f"/api/person/{pid}/dossier", params={"role_profile_id": old["id"]}).json()["focus"]
+    assert f["role_profile_id"] == cur["id"] and f["counted"] is True
+
+
+def test_s10_dossier_focus_outside_manager_scope_hidden(conn, clock, api):
+    profile(conn)
+    acc = accountant(conn)
+    pid = ingest(conn, clock)
+    c, _, uid = api("hiring_manager")
+    own_unit(conn, uid, "engineer_hw_lead")
+    r = c.get(f"/api/person/{pid}/dossier", params={"role_profile_id": acc["id"]})
+    assert r.status_code == 200 and r.json()["focus"] is None

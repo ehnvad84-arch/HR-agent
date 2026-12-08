@@ -8,22 +8,92 @@ from __future__ import annotations
 import hashlib
 import secrets
 from datetime import datetime, timedelta
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 import httpx
 import psycopg
 
 from . import crypto, scoring
-from .clock import Clock
+from .clock import SYSTEM, Clock
 from .config import get_config
-from .db import ConnFactory, one, run, setting
+from .db import ConnFactory, one, run, setting, val
 from .http import PageBudget, RateLimiter
-from .jobs import JobBlocked, JobLimit, JobNotConfigured
+from .jobs import JobBlocked, JobError, JobLimit, JobNotConfigured
 
 STATE_TTL = timedelta(minutes=10)
 AUTH_NEEDED = "нет токена hh, пройдите авторизацию: python -m hr.cli hh-auth"
 REAUTH_NEEDED = "hh не принял токен — пройдите авторизацию: python -m hr.cli hh-auth"
 SEARCH_GROUP = "4"   # method_access: просмотр резюме, найденных поиском по базе
+# method_access для откликов: 1 — работа с откликами, 3 — резюме с откликом или приглашением
+RESPONSE_GROUPS = {"1": "работа с откликами", "3": "резюме с откликом"}
+PER_PAGE = 50
+
+
+class AuthNeeded(JobNotConfigured):
+    """Токена hh нет или hh его не принял — нужно пройти hh-auth."""
+
+
+class NoAccess(JobNotConfigured):
+    """У учётной записи hh нет нужной группы method_access или оплаченного доступа."""
+
+
+class ForeignUrl(JobError):
+    """Ссылка из ответа hh ведёт не на HH_API по https: запрос не отправлен, токен не ушёл."""
+
+
+# коды отказов для API и «Схемы» (S4) и их тексты
+REFUSALS = {
+    "hh_auth": "hh не принял вход портала — администратору: пройти hh-auth",
+    "hh_no_access": "нет доступа к откликам hh: сообщите администратору",
+    "hh_unavailable": "hh не отвечает",
+    "view_limit": "предел просмотров hh на сегодня исчерпан",
+}
+
+
+def refusal(e: BaseException) -> str:
+    """Код отказа hh: view_limit, hh_no_access, hh_auth (нет токена или настройки), иначе hh_unavailable —
+    капча, 429, 5xx, сеть, бюджет страниц, чужая ссылка."""
+    if isinstance(e, ViewLimitExceeded):
+        return "view_limit"
+    if isinstance(e, NoAccess):
+        return "hh_no_access"
+    if isinstance(e, JobNotConfigured):
+        return "hh_auth"
+    return "hh_unavailable"
+
+
+def gate(conn: psycopg.Connection, limiter: RateLimiter) -> None:
+    """AD-9: общий шлюз к hh на все процессы — не чаще запроса в секунду. Строка ops.rate_gate('hh') держится
+    FOR UPDATE до конца транзакции conn: второй процесс ждёт, пока первый не отметит свой запрос."""
+    limiter.wait("hh")
+    clock = limiter.clock
+    ago = val(conn, """SELECT CASE WHEN isfinite(last_at) THEN extract(epoch FROM %s - last_at) END
+                       FROM ops.rate_gate WHERE source = 'hh' FOR UPDATE""", (clock.now(),))
+    if ago is not None:
+        wait = min(limiter.interval, limiter.interval - float(ago))   # часы ушли назад — не дольше интервала
+        if wait > 1e-3:
+            clock.sleep(wait)
+    run(conn, "UPDATE ops.rate_gate SET last_at = %s WHERE source = 'hh'", (clock.now(),))
+
+
+def pass_gate(conn_factory: ConnFactory, limiter: RateLimiter) -> None:
+    """Шлюз в своей короткой транзакции: строка свободна сразу после отметки."""
+    with conn_factory() as conn:
+        gate(conn, limiter)
+
+
+DEFAULT_PORTS = {"https": 443, "http": 80}
+
+
+def api_path(url: str) -> tuple[str, dict]:
+    """Ссылка из ответа hh (resume.url, collections[].url) → путь и параметры. Только https, хост и порт HH_API
+    (порт по умолчанию — явный :443 или без порта — один и тот же), иначе токен ушёл бы по чужому адресу."""
+    u, base = urlparse(url or ""), urlparse(get_config().hh_api)
+    if u.scheme != "https" or not u.hostname or u.hostname != base.hostname \
+            or (u.port or 443) != (base.port or DEFAULT_PORTS.get(base.scheme)) \
+            or u.username or u.password or not u.path.startswith("/"):
+        raise ForeignUrl("hh вернул ссылку на чужой адрес — запрос не отправлен")
+    return u.path, dict(parse_qsl(u.query))
 
 
 class StateError(ValueError):
@@ -106,13 +176,12 @@ def access_token(conn: psycopg.Connection, http: httpx.Client, now: datetime, fo
     refresh = crypto.decrypt(row["refresh_token_enc"]) if row and row["refresh_token_enc"] else \
         get_config().hh_refresh_token
     if not refresh:
-        raise JobNotConfigured(AUTH_NEEDED)
-    if limiter:
-        limiter.wait("hh")
+        raise AuthNeeded(AUTH_NEEDED)
+    gate(conn, limiter or RateLimiter(SYSTEM))   # строка токена уже под замком: тот же conn, без взаимной блокировки
     try:
         data = _token_request(http, {"grant_type": "refresh_token", "refresh_token": refresh})
     except httpx.HTTPError:
-        raise JobNotConfigured("токен hh не обновился — пройдите авторизацию: python -m hr.cli hh-auth") from None
+        raise AuthNeeded("токен hh не обновился — пройдите авторизацию: python -m hr.cli hh-auth") from None
     store_tokens(conn, data, row["account_id"] if row else None, now)
     return data["access_token"]
 
@@ -157,7 +226,7 @@ def raise_for_hh(r: httpx.Response) -> None:
         return
     codes = error_codes(r)
     if r.status_code == 401 or codes & (TOKEN_EXPIRED | TOKEN_DEAD):
-        raise JobNotConfigured(REAUTH_NEEDED)
+        raise AuthNeeded(REAUTH_NEEDED)
     if "view_limit_exceeded" in codes:
         raise ViewLimitExceeded("исчерпан суточный лимит просмотров резюме hh")
     if codes & SEARCH_LIMIT:
@@ -167,8 +236,8 @@ def raise_for_hh(r: httpx.Response) -> None:
     if r.status_code == 429:
         raise JobBlocked("hh ограничил частоту запросов — обход остановлен")
     if codes & NOT_PAID:
-        raise JobNotConfigured("hh: у работодателя нет оплаченного доступа к базе резюме через API")
-    raise JobNotConfigured("hh: нет доступа к базе резюме у этой учётной записи")
+        raise NoAccess("hh: у работодателя нет оплаченного доступа к базе резюме через API")
+    raise NoAccess("hh: нет доступа к базе резюме у этой учётной записи")
 
 
 class Api:
@@ -188,7 +257,7 @@ class Api:
         for attempt in range(len(RETRY_DELAYS) + 1):
             if not self.budget.take():
                 raise BudgetExhausted
-            self.limiter.wait("hh")
+            pass_gate(self.cf, self.limiter)
             r = self.http.get(f"{get_config().hh_api}{path}", params=params,
                               headers={"Authorization": f"Bearer {token}"})
             # истёкший токен hh отдаёт как 403 token_expired, а не 401
@@ -202,6 +271,38 @@ class Api:
             return r.json()
         r.raise_for_status()
         return r.json()
+
+    def get_url(self, url: str, params: dict | None = None) -> dict:
+        """GET по ссылке из ответа hh: сначала проверка адреса (api_path), потом запрос."""
+        path, query = api_path(url)
+        return self.get(path, query | (params or {}))
+
+    def vacancies(self) -> list[dict]:
+        """Активные вакансии компании, видимые менеджеру hh-auth, — и свои, и доступные ему (S1)."""
+        eid = get_config().hh_employer_id
+        if not eid:
+            raise JobNotConfigured("HH_EMPLOYER_ID не задан")
+        items: list[dict] = []
+        page = 0
+        while True:
+            d = self.get(f"/employers/{eid}/vacancies/active",
+                         {"all_accessible": "true", "per_page": PER_PAGE, "page": page})
+            items += d.get("items") or []
+            page += 1
+            if page >= int(d.get("pages") or 1):
+                return items
+
+    def negotiations(self, hh_vacancy_id: str) -> dict:
+        """Коллекции откликов и приглашений вакансии: у каждой url и счётчики (S2)."""
+        return self.get("/negotiations", {"vacancy_id": hh_vacancy_id})
+
+    def collection(self, url: str, page: int) -> dict:
+        """Страница коллекции по её url из ответа hh."""
+        return self.get_url(url, {"page": page, "per_page": PER_PAGE})
+
+    def resume(self, url: str) -> dict:
+        """Полное резюме откликнувшегося по resume.url отклика (группа 3 method_access)."""
+        return self.get_url(url)
 
 
 def search_params(conn: psycopg.Connection, profile: dict) -> dict:
@@ -244,7 +345,7 @@ def selftest(conn_factory: ConnFactory, http: httpx.Client, now: datetime,
         token = access_token(conn, http, now, limiter=limiter)
 
     def get(path: str, params: dict | None = None) -> dict:
-        limiter.wait("hh")
+        pass_gate(conn_factory, limiter)
         r = http.get(f"{get_config().hh_api}{path}", params=params, headers={"Authorization": f"Bearer {token}"})
         raise_for_hh(r)
         return r.json()
@@ -252,11 +353,13 @@ def selftest(conn_factory: ConnFactory, http: httpx.Client, now: datetime,
     me = get("/me")
     eid, mid = (me.get("employer") or {}).get("id"), (me.get("manager") or {}).get("id")
     if not (me.get("is_employer") and eid and mid):
-        raise JobNotConfigured("токен hh выдан не менеджеру работодателя — "
-                               "пройдите авторизацию: python -m hr.cli hh-auth")
+        raise AuthNeeded("токен hh выдан не менеджеру работодателя — "
+                         "пройдите авторизацию: python -m hr.cli hh-auth")
     groups = get(f"/employers/{eid}/managers/{mid}/method_access").get("items") or []
-    search_access = any(str(g.get("id")) == SEARCH_GROUP and (g.get("access") or {}).get("has_access")
-                        for g in groups)
+    opened = {str(g.get("id")) for g in groups if (g.get("access") or {}).get("has_access")}
+    search_access = SEARCH_GROUP in opened
+    named = {str(g.get("id")): g.get("description") or g.get("name") for g in groups}
+    missing = [{"id": g, "name": named.get(g) or name} for g, name in RESPONSE_GROUPS.items() if g not in opened]
     services = [{"type": (s.get("service_type") or {}).get("id"), "name": (s.get("service_type") or {}).get("name"),
                  "balance": (s.get("balance") or {}).get("actual"), "expires_at": s.get("expires_at")}
                 for s in get(f"/employers/{eid}/services/payable_api_actions/active").get("items") or []]
@@ -264,7 +367,8 @@ def selftest(conn_factory: ConnFactory, http: httpx.Client, now: datetime,
     found = None
     if search_access:
         found = get("/resumes", {"text": "инженер", "area": "53", "per_page": 1}).get("found")
-    return {"search_access": search_access, "services": services, "views_left": left.get("resume_view_from_api"),
+    return {"search_access": search_access, "responses_access": not missing, "missing_groups": missing,
+            "services": services, "views_left": left.get("resume_view_from_api"),
             "views_left_site": left.get("resume_view"), "found": found}
 
 
@@ -277,7 +381,7 @@ def limits_today(conn_factory: ConnFactory, http: httpx.Client, now: datetime,
         token = access_token(conn, http, now, limiter=limiter)
 
     def get(path: str) -> dict:
-        limiter.wait("hh")
+        pass_gate(conn_factory, limiter)
         r = http.get(f"{get_config().hh_api}{path}", headers={"Authorization": f"Bearer {token}"})
         raise_for_hh(r)
         return r.json()
@@ -285,8 +389,8 @@ def limits_today(conn_factory: ConnFactory, http: httpx.Client, now: datetime,
     me = get("/me")
     eid, mid = (me.get("employer") or {}).get("id"), (me.get("manager") or {}).get("id")
     if not (eid and mid):
-        raise JobNotConfigured("токен hh выдан не менеджеру работодателя — "
-                               "пройдите авторизацию: python -m hr.cli hh-auth")
+        raise AuthNeeded("токен hh выдан не менеджеру работодателя — "
+                         "пройдите авторизацию: python -m hr.cli hh-auth")
     left = get(f"/employers/{eid}/managers/{mid}/limits/resume").get("left") or {}
     package = [(s.get("balance") or {}).get("actual") for s in
                get(f"/employers/{eid}/services/payable_api_actions/active").get("items") or []

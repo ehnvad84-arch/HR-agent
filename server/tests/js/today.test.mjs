@@ -6,7 +6,7 @@ import {
   actionTitle, alertReason, badgeCount, dayLabel, interviewTitle, isEmptyDay, plural, scoreBand, silentText,
   statusTitle, timeLabel, whenLabel,
 } from "../../web/js/format.js";
-import { normalizeToday } from "../../web/js/screens/today-model.js";
+import { normalizeToday, signalRole } from "../../web/js/screens/today-model.js";
 
 const NOW = new Date(2026, 9, 29, 14, 30);   // 29 октября 2026, 14:30 по часовому поясу процесса
 const at = (d, h, m = 0) => new Date(2026, 9, d, h, m).toISOString();
@@ -123,7 +123,9 @@ test("S7: «Закрыть» — отказ кандидата с причино
   assert.deepEqual(buildStalledClose({ target: targets[0], reason: "no_contact", comment: "" }),
     { ok: true, vacancyId: 3, payload: { slot: 4, outcome: "refused", reason: "no_contact" } });
   assert.equal(buildStalledClose({ target: targets[0], reason: "", comment: "" }).error, "Выберите причину");
-  assert.equal(buildStalledClose({ target: targets[0], reason: "other", comment: "коротко" }).ok, false);
+  assert.equal(buildStalledClose({ target: targets[0], reason: "other", comment: "коротко", min: 100 }).ok, false);   // порог поднят в настройках
+  assert.equal(buildStalledClose({ target: targets[0], reason: "other", comment: "" }).ok, false);   // S8: без минимума, но комментарий нужен
+  assert.equal(buildStalledClose({ target: targets[0], reason: "other", comment: "." }).ok, true);
   assert.equal(buildStalledClose({ target: null, reason: "no_contact" }).error, "У человека нет открытого этапа");
 });
 
@@ -132,4 +134,11 @@ test("«В резерв» у зависшего — только без откр
     hint: "В резерв — после итога этапа: сначала «Закрыть» и отметьте причину" });
   assert.deepEqual(reserveOption({ candidate_id: 5, stages: [] }), { show: true, hint: "" });
   assert.deepEqual(reserveOption({ candidate_id: 5 }), { show: true, hint: "" });
+});
+
+test("S10: досье из «Сегодня» несёт должность сигнала с наибольшим баллом (focus_role_profile_id); нет её — своя должность сигнала", () => {
+  assert.deepEqual(signalRole({ focus_role_profile_id: 14, role_profile_id: 11 }), { role: 14 });
+  assert.deepEqual(signalRole({ focus_role_profile_id: null, role_profile_id: 11 }), { role: 11 });
+  assert.deepEqual(signalRole({}), {});
+  assert.deepEqual(signalRole(null), {});
 });

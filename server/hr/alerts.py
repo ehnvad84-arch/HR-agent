@@ -41,7 +41,11 @@ def _what(kinds: list[str]) -> str:
 
 def evaluate(conn: psycopg.Connection, person_id: int, events: list[tuple[str, dict]], scores: list[dict],
              now: datetime) -> int:
-    """Возвращает число созданных или обновлённых сигналов."""
+    """Возвращает число созданных или обновлённых сигналов. Должности на паузе (hh-integration S9) сигналов
+    не дают: их оценки не участвуют."""
+    from .profiles import paused_codes  # profiles → pipeline → alerts: импорт здесь, без цикла
+    stopped = paused_codes(conn) if scores else set()
+    scores = [x for x in scores if x["profile"]["code"] not in stopped]
     p = one(conn, "SELECT * FROM person WHERE id = %s", (person_id,))
     if not p or not scores or not events or p["candidate_id"]:
         return 0

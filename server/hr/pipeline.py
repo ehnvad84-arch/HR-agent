@@ -146,13 +146,24 @@ def with_synonyms(conn: psycopg.Connection, profiles: list[dict]) -> list[dict]:
     return profiles
 
 
-def current_profiles(conn: psycopg.Connection) -> list[dict]:
-    """Действующая версия по каждому коду: активна, утверждена, утверждена последней (S17)."""
-    return with_synonyms(conn, rows(conn, """
+def current_profiles(conn: psycopg.Connection, collecting: bool = False) -> list[dict]:
+    """Действующая версия по каждому коду: активна, утверждена, утверждена последней (S17).
+    collecting — только те, по которым ищем людей: без должностей на паузе (hh-integration S9) — для обхода
+    и порога заведения; оценки уже заведённых считаются по всем."""
+    out = with_synonyms(conn, rows(conn, """
         SELECT DISTINCT ON (rp.code) rp.*, d.code AS dept_code
         FROM role_profile rp JOIN department d ON d.id = rp.department_id
         WHERE rp.is_active AND rp.approved_by IS NOT NULL AND rp.approved_at IS NOT NULL
         ORDER BY rp.code, rp.approved_at DESC, rp.id DESC"""))
+    if not collecting:
+        return out
+    paused = paused_codes(conn)                          # один запрос на список, не на каждый профиль
+    return [p for p in out if p["code"] not in paused]
+
+
+def paused_codes(conn: psycopg.Connection) -> set[str]:
+    from . import profiles  # profiles импортирует pipeline — импорт здесь, без цикла
+    return profiles.paused_codes(conn)
 
 
 def keyword_terms(profiles: list[dict]) -> set[str]:
@@ -271,11 +282,12 @@ def rescore_person(conn: psycopg.Connection, person_id: int, profiles: list[dict
     out = []
     for pr in profiles:
         s = scoring.score(person, scoring.Profile.from_row(pr), prm, **sem.kw(pr["id"]))
-        prev = one(conn, "SELECT score, profile_version FROM match WHERE person_id = %s AND role_profile_id = %s",
-                   (person_id, pr["id"]))
+        prev = one(conn, """SELECT score, profile_version, features ? '_no_core' AS no_core FROM match
+                            WHERE person_id = %s AND role_profile_id = %s""", (person_id, pr["id"]))
         t = scoring.template_explanation(s)
         text = "\n".join([t["why"], t["gap"], "Спросить: " + "; ".join(t["questions"])])
-        unchanged = prev and prev["score"] == s.score and prev["profile_version"] == pr["version"]
+        unchanged = (prev and prev["score"] == s.score and prev["profile_version"] == pr["version"]
+                     and prev["no_core"] == ("_no_core" in s.features))
         if not unchanged:
             run(conn, """
                 INSERT INTO match (person_id, role_profile_id, profile_version, score, features, explanation, model)
@@ -387,12 +399,18 @@ def passes_threshold(conn: psycopg.Connection, n: Norm, profiles: list[dict], pa
     """Лучший балл резюме, если он не ниже watch_threshold; иначе None (S12, S13).
     partial — выдача поиска без навыков: решаем, запрашивать ли полное резюме.
     vec — вектор полного резюме из «серой зоны» (S7): балл с близостью по смыслу."""
+    best = best_score(conn, n, profiles, partial, vec)
+    return best if best >= int(setting(conn, "watch_threshold", 60)) else None
+
+
+def best_score(conn: psycopg.Connection, n: Norm, profiles: list[dict], partial: bool = False,
+               vec: list[float] | None = None) -> int:
+    """Лучший балл резюме по профилям, без порога."""
     prm = params(conn)
     sem = Semantic.of(conn, [pr["id"] for pr in profiles], vec=vec) if vec is not None and not partial \
         else Semantic()
-    best = max((scoring.score(norm_person(n), scoring.Profile.from_row(pr), prm, partial=partial,
+    return max((scoring.score(norm_person(n), scoring.Profile.from_row(pr), prm, partial=partial,
                               **sem.kw(pr["id"])).score for pr in profiles), default=0)
-    return best if best >= int(setting(conn, "watch_threshold", 60)) else None
 
 
 def gray_zone(conn: psycopg.Connection, n: Norm, profiles: list[dict]) -> bool:
@@ -412,6 +430,29 @@ def card_for_observation(conn: psycopg.Connection, res: ProcessResult, source_co
     best = passes_threshold(conn, n, profiles, vec=vec) if profiles else None
     if best is None:
         return False
+    _stitch_or_create(conn, res, source_code, n, now, best)
+    return True
+
+
+def forced_card(conn: psycopg.Connection, res: ProcessResult, source_code: str, n: Norm, raw: dict,
+                now: datetime, profiles: list[dict], vec: list[float] | None = None) -> None:
+    """Наблюдение, которое обязано получить карточку (отклик hh): без порога. Тот же соискатель hh (owner.id) —
+    его человек; иначе обычная сшивка; иначе новая карточка."""
+    o = raw.get("owner")
+    owner = o.get("id") if isinstance(o, dict) else None
+    pid = val(conn, """SELECT person_id FROM observation
+                       WHERE (raw->'owner'->>'id') = %s AND person_id IS NOT NULL AND id <> %s
+                       ORDER BY last_seen DESC LIMIT 1""", (str(owner), res.observation_id)) if owner else None
+    if pid:
+        res.person_id = pid
+        attach(conn, pid, res.observation_id, n)
+        res.events = [("resume_updated", {"new_source": source_code, "same_owner": True})]
+        return
+    _stitch_or_create(conn, res, source_code, n, now, best_score(conn, n, profiles, vec=vec) if profiles else 0)
+
+
+def _stitch_or_create(conn: psycopg.Connection, res: ProcessResult, source_code: str, n: Norm, now: datetime,
+                      best: int) -> None:
     cands = stitch_candidates(conn, n, res.observation_id)
     auto = float(setting(conn, "merge_auto_similarity", 0.92))
     ask = float(setting(conn, "merge_ask_similarity", 0.6))
@@ -419,7 +460,7 @@ def card_for_observation(conn: psycopg.Connection, res: ProcessResult, source_co
         res.person_id = cands[0][0]
         attach(conn, res.person_id, res.observation_id, n)
         res.events = [("resume_updated", {"new_source": source_code, "similarity": cands[0][1]})]
-        return True
+        return
     res.person_id = create_person(conn, n, now)
     res.person_created = True
     run(conn, "UPDATE observation SET person_id = %s WHERE id = %s", (res.person_id, res.observation_id))
@@ -427,7 +468,6 @@ def card_for_observation(conn: psycopg.Connection, res: ProcessResult, source_co
     if cands and cands[0][1] >= ask:
         ask_merge(conn, res.person_id, *cands[0])
         res.merge_question = True
-    return True
 
 
 def _finish(conn: psycopg.Connection, res: ProcessResult, now: datetime, profiles: list[dict],
@@ -451,17 +491,26 @@ def _finish(conn: psycopg.Connection, res: ProcessResult, now: datetime, profile
     return res
 
 
+def _collecting(conn: psycopg.Connection, profiles: list[dict]) -> list[dict]:
+    """Порог заведения — без должностей на паузе (hh-integration S9)."""
+    stopped = paused_codes(conn)
+    return [p for p in profiles if p["code"] not in stopped]
+
+
 def process(conn: psycopg.Connection, source: dict, n: Norm, raw: dict, now: datetime,
-            vec: list[float] | None = None) -> ProcessResult:
+            vec: list[float] | None = None, force: bool = False) -> ProcessResult:
     """Приём одного резюме: от записи до оценок. Вызывается внутри транзакции резюме.
-    vec — вектор полного резюме hh из «серой зоны», посчитанный до транзакции (S7)."""
+    vec — вектор полного резюме hh из «серой зоны», посчитанный до транзакции (S7).
+    force — человек нужен при любом балле (отклик hh, hh-integration S2): res.person_id всегда есть."""
     obs = upsert_observation(conn, source, n, raw, now)
     res = ProcessResult(obs.id, obs.new, obs.changed, obs.person_id)
-    if not (obs.new or obs.changed or obs.was_gone):
+    if not (obs.new or obs.changed or obs.was_gone or (force and obs.person_id is None)):
         return res
     profiles = current_profiles(conn)
     if obs.person_id is None:
-        if not card_for_observation(conn, res, source["code"], n, now, profiles, vec):
+        if force:
+            forced_card(conn, res, source["code"], n, raw, now, profiles, vec)
+        elif not card_for_observation(conn, res, source["code"], n, now, _collecting(conn, profiles), vec):
             return res              # «увидел, но мимо»: наблюдение лежит до следующего изменения
     else:
         res.events = (events_from_diff(obs.diff, keyword_terms(profiles)) if obs.changed
@@ -510,13 +559,64 @@ def rescore_profile(conn_factory: ConnFactory, role_profile_id: int, now: dateti
                                   AND (o.retention_until IS NULL OR o.retention_until >= %s::date)
                                 ORDER BY o.id LIMIT %s""", (last, now, BATCH))
             profiles = current_profiles(conn)
+            collecting = _collecting(conn, profiles)       # hh-integration S9: порог — без должностей на паузе
             for o in obs:
                 res = ProcessResult(o["id"], False, False)
-                if card_for_observation(conn, res, o["code"], normalize(o["code"], o["raw"]), now, profiles):
+                if card_for_observation(conn, res, o["code"], normalize(o["code"], o["raw"]), now, collecting):
                     _finish(conn, res, now, profiles)
                     stats.persons += int(res.person_created)
         if not obs:
             break
         stats.skipped += len(obs)
         last = obs[-1]["id"]
+    with conn_factory() as conn:                      # ревью m4: как в rescore_all, по коду этой должности
+        stats.extra = {"dismissed": len(dismiss_no_core(conn, now, pr["code"]))}
+    return stats
+
+
+def dismiss_no_core(conn: psycopg.Connection, now: datetime, code: str | None = None) -> list[int]:
+    """hh-integration S10: открытые сигналы, чья должность по действующей версии профиля не засчитана
+    (_no_core), — dismissed от служебного агента. code — только эта должность; None — все. Возвращает id."""
+    from .hh_responses import agent_id  # hh_responses импортирует pipeline — импорт здесь, без цикла
+    return [r["id"] for r in rows(conn, """
+        UPDATE alert a SET state = 'dismissed', decided_at = %s, decided_by = %s
+        FROM role_profile rp
+        WHERE a.state = 'new' AND rp.id = a.role_profile_id AND (%s::text IS NULL OR rp.code = %s)
+          AND EXISTS (
+            SELECT 1 FROM match m JOIN role_profile x ON x.id = m.role_profile_id
+            WHERE m.person_id = a.person_id AND x.code = rp.code AND m.features ? '_no_core'
+              AND x.id IN (SELECT DISTINCT ON (y.code) y.id FROM role_profile y      -- действующие версии
+                           WHERE y.is_active AND y.approved_by IS NOT NULL AND y.approved_at IS NOT NULL
+                           ORDER BY y.code, y.approved_at DESC, y.id DESC))
+        RETURNING a.id""", (now, agent_id(conn), code, code))]
+
+
+def rescore_all(conn_factory: ConnFactory, now: datetime | None = None) -> JobStats:
+    """hh-integration S10, один раз после выпуска: все люди по действующим версиям профилей; открытые сигналы,
+    чья должность теперь не засчитана (_no_core), — dismissed; итог — agent_change kind «rescore». Пачками."""
+    now = now or datetime.now(UTC)
+    stats = JobStats()
+    last = 0
+    while True:
+        with conn_factory() as conn:
+            profiles = current_profiles(conn)
+            ids = [r["id"] for r in rows(conn, "SELECT id FROM person WHERE id > %s ORDER BY id LIMIT %s",
+                                         (last, BATCH))]
+            for pid in ids:
+                stats.changed += sum("_no_core" in x["s"].features for x in rescore_person(conn, pid, profiles))
+        if not ids:
+            break
+        stats.seen += len(ids)
+        last = ids[-1]
+    with conn_factory() as conn:
+        dismissed = dismiss_no_core(conn, now)
+        prm = params(conn)
+        run(conn, """INSERT INTO agent_change (kind, before, after, applied_at, note)
+                     VALUES ('rescore', NULL, %s, %s, %s)""",
+            (j({"rule": "_no_core", "core_title_min": prm.core_title_min, "persons": stats.seen,
+                "no_core": stats.changed, "dismissed": len(dismissed)}), now,
+             f"Переоценка всех людей: без совпадения навыков и названия должность не засчитана "
+             f"(порог названия {prm.core_title_min:g}); людей {stats.seen}, не засчитано пар {stats.changed}, "
+             f"закрыто сигналов {len(dismissed)}"))
+    stats.extra = {"dismissed": len(dismissed), "no_core": stats.changed}
     return stats

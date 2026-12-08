@@ -6,7 +6,8 @@ import { hashFor } from "./router.js";
 
 /** Имя, если hh его отдал, иначе ярлык «должность, город». */
 export const personName = (person) => person.name || person.label || "Без имени";
-export const personHref = (id) => hashFor("person", { id });
+/** Адрес досье; role — должность, откуда открыли (S10): досье покажет её разбор сверху. */
+export const personHref = (id, role = null) => hashFor("person", { id }, role ? { role } : {});
 
 /** Значок «нет фото и нет имени» (П:917–921). */
 export function silhouette() {
