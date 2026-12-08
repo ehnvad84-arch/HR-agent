@@ -178,8 +178,8 @@ def close(conn: psycopg.Connection, vacancy_id: int, comment: str, user_id: int,
             raise Invalid("ответьте, продолжать ли поиск людей по должности")
         keep_sourcing = True
     run(conn, """UPDATE vacancy SET state = 'closed', close_comment = %s, closed_by = %s, closed_at = %s,
-                                    keep_sourcing = %s
-                 WHERE id = %s""", (comment.strip(), user_id, now.date(), keep_sourcing, vacancy_id))
+                                    closed_ts = %s, keep_sourcing = %s
+                 WHERE id = %s""", (comment.strip(), user_id, now.date(), now, keep_sourcing, vacancy_id))
     run(conn, """UPDATE ops.vacancy_pause SET to_date = GREATEST(from_date, %s)
                  WHERE vacancy_id = %s AND to_date IS NULL""", (now.date(), vacancy_id))   # S14: пауза — до закрытия
     if v["code"] in profiles.paused_codes(conn):
@@ -244,7 +244,8 @@ def reopen(conn: psycopg.Connection, vacancy_id: int, user_id: int, now: datetim
     run(conn, """INSERT INTO ops.vacancy_pause (vacancy_id, from_date, to_date, kind, by)
                  SELECT id, closed_at, GREATEST(closed_at, %s), 'closed_gap', %s FROM vacancy
                  WHERE id = %s AND closed_at IS NOT NULL""", (now.astimezone(MSK).date(), user_id, vacancy_id))
-    run(conn, "UPDATE vacancy SET state = 'open', closed_at = NULL, closed_by = NULL WHERE id = %s", (vacancy_id,))
+    run(conn, """UPDATE vacancy SET state = 'open', closed_at = NULL, closed_ts = NULL, closed_by = NULL
+                 WHERE id = %s""", (vacancy_id,))
     _audit(conn, user_id, vacancy_id, {"reopen": True}, now)
     if was_paused:                                  # S9: «Открыть заново» включает поиск по должности
         _sourcing_change(conn, v["code"], True, vacancy_id, v["title"], user_id, now)

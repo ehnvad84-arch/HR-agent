@@ -79,7 +79,7 @@ _PAUSED = """
         SELECT DISTINCT ON (rp.code) rp.code, v.id AS vacancy_id, v.title, v.closed_at, v.keep_sourcing
         FROM vacancy v JOIN role_profile rp ON rp.id = v.role_profile_id
         WHERE v.state = 'closed'
-        ORDER BY rp.code, v.closed_at DESC NULLS LAST, v.id DESC) last
+        ORDER BY rp.code, v.closed_at DESC NULLS LAST, v.closed_ts DESC NULLS LAST, v.id DESC) last
     WHERE NOT keep_sourcing AND NOT EXISTS (
         SELECT 1 FROM vacancy o JOIN role_profile x ON x.id = o.role_profile_id
         WHERE x.code = last.code AND o.state IN ('open', 'on_hold'))"""
@@ -87,7 +87,8 @@ _PAUSED = """
 
 def paused(conn: psycopg.Connection) -> dict[str, dict]:
     """hh-integration S9: должности, поиск людей по которым остановлен: нет открытой или на паузе вакансии,
-    а последняя закрытая — с ответом «нет» на «Продолжать поиск» (vacancy.keep_sourcing = false).
+    а последняя закрытая — с ответом «нет» на «Продолжать поиск» (vacancy.keep_sourcing = false). Последняя — по
+    дате и времени закрытия (closed_ts, миграция 016); закрытые до 016 в тот же день — раньше, между собой по id.
     {код: {vacancy_id, title, closed_at}} — какой вакансией и когда остановлен."""
     return {r.pop("code"): r for r in rows(conn, _PAUSED)}
 

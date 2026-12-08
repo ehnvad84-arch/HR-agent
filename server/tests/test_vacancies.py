@@ -363,3 +363,24 @@ def test_s9_listing_flags(conn, api, prof):
     assert closed["keep_sourcing"] is False and closed["sourcing_paused"] is True
     row = next(p for p in c.get("/api/profiles").json()["items"] if p["code"] == prof["code"])
     assert row["sourcing_paused"]["vacancy_id"] == vid and row["sourcing_paused"]["title"] == prof["title"]
+
+
+
+@pytest.mark.parametrize("last_answer", [False, True])
+def test_s9_two_closed_same_day_last_by_time(conn, prof, last_answer):
+    """Ревью M1: две вакансии одной должности закрыты в один день — «последняя закрытая» по времени закрытия,
+    а не по id: ответ последней («нет» или «да») действует при любом порядке id."""
+    rec = user(conn, "rec", "recruiter")
+    small = vacancies.create(conn, prof["id"], prof["title"], rec, hiring_manager_id=BOSS["id"])
+    big = vacancies.create(conn, prof["id"], "Вторая", rec, hiring_manager_id=BOSS["id"])
+    day = datetime(2026, 12, 8, 7, tzinfo=UTC)
+    for i, (first, last) in enumerate([(big, small), (small, big)]):
+        if i:
+            vacancies.reopen(conn, first, rec, day + timedelta(hours=4))
+            vacancies.reopen(conn, last, rec, day + timedelta(hours=4))
+        # первая закрыта при открытой второй, но с явным противоположным ответом
+        vacancies.close(conn, first, "нашли", rec, day + timedelta(hours=1 + 4 * i), keep_sourcing=not last_answer)
+        vacancies.close(conn, last, "нашли", rec, day + timedelta(hours=3 + 4 * i), keep_sourcing=last_answer)
+        assert (prof["code"] in profiles.paused_codes(conn)) is (not last_answer), (first, last)
+        if not last_answer:
+            assert profiles.paused(conn)[prof["code"]]["vacancy_id"] == last
