@@ -4,3 +4,7 @@
 -- день, не различить. Заполняет закрытие v1.4.0, «Открыть заново» очищает. У закрытых раньше — NULL: среди
 -- закрытых в тот же день они считаются более ранними, между собой — по id, как до 016.
 ALTER TABLE vacancy ADD COLUMN IF NOT EXISTS closed_ts timestamptz;
+
+-- S2 (ревью M3): полное резюме отклика недоступно — hh ответил 404, 410 или 403 на resume.url (резюме скрыто или
+-- удалено) либо ссылка не на hh. Такой отклик больше не запрашивается и не тратит суточный предел.
+ALTER TABLE ops.hh_response ADD COLUMN IF NOT EXISTS full_unavailable_at timestamptz;

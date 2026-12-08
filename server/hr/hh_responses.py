@@ -362,16 +362,19 @@ def _poll(conn_factory: ConnFactory, api: hh.Api, link: dict, active: dict, max_
 
 def _fill_full(conn_factory: ConnFactory, api: hh.Api, link_ids: list[int], cap: int, now: datetime, counts: dict,
                stats: JobStats) -> None:
-    """Полные резюме принятых откликов по resume.url (topic_id — id отклика), старые первыми, до
-    hh_response_resume_per_day в сутки. Не скачанное — в воронке с коротким, полное — следующим прогоном."""
+    """Полные резюме принятых откликов по resume.url (topic_id — id отклика), свежие первыми, до
+    hh_response_resume_per_day в сутки. Не скачанное — в воронке с коротким, полное — следующим прогоном.
+    Резюме скрыто или удалено (404, 410, 403 без причины прогона) или ссылка не на hh — отклик помечается
+    «резюме недоступно» (full_unavailable_at) и больше не запрашивается. Вход, капча, 429 — отказ прогона."""
     with conn_factory() as conn:
         todo = rows(conn, """
             SELECT r.negotiation_id, o.raw->>'url' AS url
             FROM ops.hh_response r
             JOIN observation o ON o.external_id = r.resume_id
                               AND o.source_id = (SELECT id FROM source WHERE code = 'hh')
-            WHERE r.link_id = ANY(%s) AND r.full_at IS NULL AND r.candidate_id IS NOT NULL
-            ORDER BY r.received_at, r.negotiation_id""", (link_ids,))
+            WHERE r.link_id = ANY(%s) AND r.full_at IS NULL AND r.full_unavailable_at IS NULL
+              AND r.candidate_id IS NOT NULL
+            ORDER BY r.hh_created_at DESC, r.negotiation_id""", (link_ids,))
     for t in todo:
         if not quota.take(conn_factory, FULL_KEY, cap, now=now):
             stats.note = (f"Предел полных резюме откликов hh на сегодня исчерпан: {cap} из {cap}. Отклики уже в "
@@ -382,7 +385,16 @@ def _fill_full(conn_factory: ConnFactory, api: hh.Api, link_ids: list[int], cap:
         except hh.ViewLimitExceeded:
             stats.note = f"{hh.REFUSALS['view_limit']} — полные резюме откликов следующим прогоном"
             return
-        except (httpx.HTTPError, hh.ForeignUrl):
+        except (hh.NoAccess, hh.ForeignUrl, httpx.HTTPStatusError) as e:
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code not in (404, 410):
+                stats.errors += 1            # 5xx после повторов — следующим прогоном
+                continue
+            with conn_factory() as conn:     # резюме скрыто, удалено или ссылка чужая — больше не запрашиваем
+                run(conn, "UPDATE ops.hh_response SET full_unavailable_at = %s WHERE negotiation_id = %s",
+                    (now, t["negotiation_id"]))
+            counts["unavailable"] += 1
+            continue
+        except httpx.TransportError:
             stats.errors += 1
             continue
         with conn_factory() as conn:
@@ -398,7 +410,7 @@ def collect_hh_responses(conn_factory: ConnFactory, *, http: httpx.Client | None
     clock = clock or SYSTEM
     now = clock.now()
     stats = JobStats()
-    counts = dict.fromkeys(("new", "repeated", "known", "no_resume", "full"), 0)
+    counts = dict.fromkeys(("new", "repeated", "known", "no_resume", "full", "unavailable"), 0)
     with conn_factory() as conn:
         every = float(setting(conn, "hh_responses_every_min", 30))
         links = [lk for lk in _open_links(conn) if _link_due(lk, now, every)]

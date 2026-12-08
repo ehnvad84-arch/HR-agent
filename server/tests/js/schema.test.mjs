@@ -228,6 +228,11 @@ test("S4: итог задачи «Отклики hh» — вакансий, но
   assert.equal(runInfo(RESP_OK, NOW).title, "Отклики hh");
 });
 
+test("ревью M3: резюме откликов, скрытые или удалённые на hh, — в итоге прогона", () => {
+  assert.deepEqual(statFacts("collect_hh_responses", { ...ZERO, extra: { vacancies: 1, full: 2, unavailable: 1 } }),
+    ["вакансий 1", "полных резюме 2", "резюме недоступно 1"]);
+});
+
 test("S4: пропущенный опрос — чип «пропущен» и причина, а не «ошибка»", () => {
   const run = runInfo(RESP_DOWN, NOW);
   assert.equal(run.statusText, "пропущен");

@@ -54,11 +54,11 @@ const JOB_LABELS = {
 };
 const EXTRA_LABELS = { vectors: "векторов", vector_errors: "ошибок векторов" };
 
-/** «Отклики hh» (hh-integration S4): вакансий, новых откликов, повторных, полных резюме, пропущенных вакансий. */
+/** «Отклики hh» (hh-integration S4): вакансий, новых откликов, повторных, полных резюме, недоступных резюме, пропущенных вакансий. */
 function responseFacts(s) {
   const extra = s.extra && typeof s.extra === "object" ? s.extra : {};
   const parts = [["вакансий", extra.vacancies], ["новых откликов", s.new], ["повторных", extra.repeated], ["полных резюме", extra.full],
-    ["вакансий пропущено", s.skipped]];
+    ["резюме недоступно", extra.unavailable], ["вакансий пропущено", s.skipped]];
   return parts.filter(([, n]) => Number(n) > 0).map(([label, n]) => `${label} ${numText(Number(n))}`);
 }
 

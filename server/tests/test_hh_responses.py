@@ -491,12 +491,13 @@ class RespFake(FakeHH):
     """Заглушка hh для опроса откликов: активные вакансии со счётчиком, коллекции откликов по вакансии hh
     (cols[(hh_id, коллекция)] — страницы элементов, новые первыми), полные резюме, отказы по вакансии hh."""
 
-    def __init__(self, counters=None, cols=None, neg_errors=None, resume_reply=None, **kw):
+    def __init__(self, counters=None, cols=None, neg_errors=None, resume_reply=None, resume_replies=None, **kw):
         super().__init__(**kw)
         self.counters = counters if counters is not None else {"9101": 1}
         self.cols = cols or {}
         self.neg_errors = neg_errors or {}
         self.resume_reply = resume_reply
+        self.resume_replies = resume_replies or {}   # {id резюме: ответ} — отказ по одному резюме
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         p, q = req.url.path, dict(req.url.params)
@@ -523,6 +524,8 @@ class RespFake(FakeHH):
             if self.resume_reply is not None:
                 return self.resume_reply
             rid = p.split("/")[2]
+            if rid in self.resume_replies:
+                return self.resume_replies[rid]
             short = next(it["resume"] for pages in self.cols.values() for pg in pages for it in pg
                          if it["resume"]["id"] == rid)
             return httpx.Response(200, json=dict(short, about="полное резюме",
@@ -671,19 +674,20 @@ def test_s02_page_limit_interrupts_cursor_stays_next_run_continues(conn, conn_fa
 
 
 def test_s02_full_resumes_up_to_daily_cap_rest_next_day(conn, conn_factory, s5, rclock):
-    """Полные резюме — по resume.url отклика (с topic_id), до hh_response_resume_per_day в сутки; исчерпан —
-    отклик в воронке с коротким, полное — следующим прогоном после смены суток."""
+    """Полные резюме — по resume.url отклика (с topic_id), свежие отклики первыми (ревью M3), до
+    hh_response_resume_per_day в сутки; исчерпан — отклик в воронке с коротким, полное — следующим прогоном после
+    смены суток."""
     db.run(conn, "UPDATE settings SET value = '1' WHERE key = 'hh_response_resume_per_day'")
     f = RespFake(counters={"9101": 2}, cols={("9101", "response"): [[resp(2, T0 - timedelta(hours=1)),
                                                                       resp(1, T0 - timedelta(hours=2))]]})
     res = collect(conn_factory, f, rclock)
     assert res.ok and res.stats.extra["full"] == 1 and "Предел полных резюме" in res.stats.note
     got = [c for c in f.calls if c[1].startswith("/resumes/")]
-    assert got == [("GET", "/resumes/r-1", {"topic_id": "n1"})]
+    assert got == [("GET", "/resumes/r-2", {"topic_id": "n2"})]
     full = {r["negotiation_id"]: r["full_at"] for r in db.rows(conn, "SELECT negotiation_id, full_at FROM "
                                                                     "ops.hh_response")}
-    assert full["n1"] is not None and full["n2"] is None
-    assert db.val(conn, "SELECT raw->>'about' FROM observation WHERE external_id = 'r-1'") == "полное резюме"
+    assert full["n2"] is not None and full["n1"] is None
+    assert db.val(conn, "SELECT raw->>'about' FROM observation WHERE external_id = 'r-2'") == "полное резюме"
     assert db.val(conn, "SELECT count(*) FROM ops.candidate_stage") == 2
     rclock.advance(31 * 60)
     n = len(f.calls)
@@ -692,9 +696,38 @@ def test_s02_full_resumes_up_to_daily_cap_rest_next_day(conn, conn_factory, s5, 
     n = len(f.calls)
     res = collect(conn_factory, f, rclock)
     assert res.ok and res.stats.extra["full"] == 1
-    assert [p for p in f.paths(n) if p.startswith("/resumes/")] == ["/resumes/r-2"]
+    assert [p for p in f.paths(n) if p.startswith("/resumes/")] == ["/resumes/r-1"]
     assert db.val(conn, "SELECT count(*) FROM ops.hh_response WHERE full_at IS NULL") == 0
 
+
+
+@pytest.mark.parametrize("reply", [httpx.Response(404), httpx.Response(410), hh_error(403, "forbidden")],
+                         ids=["404", "410", "403"])
+def test_s02_resume_unavailable_marked_not_retried(conn, conn_factory, s5, rclock, reply):
+    """Ревью M3: резюме отклика скрыто или удалено (404, 410, 403 на resume.url) — отклик помечается «резюме
+    недоступно», прогон идёт дальше и не считается «нет доступа к откликам»; следующие прогоны это резюме не
+    запрашивают и предел на него не тратят."""
+    db.run(conn, "UPDATE settings SET value = '2' WHERE key = 'hh_response_resume_per_day'")
+    f = RespFake(counters={"9101": 3}, resume_replies={"r-3": reply},
+                 cols={("9101", "response"): [[resp(3, T0 - timedelta(hours=1)), resp(2, T0 - timedelta(hours=2)),
+                                               resp(1, T0 - timedelta(hours=3))]]})
+    res = collect(conn_factory, f, rclock)
+    assert res.ok, res.error
+    assert [p for p in f.paths() if p.startswith("/resumes/")] == ["/resumes/r-3", "/resumes/r-2"]
+    assert res.stats.extra["full"] == 1 and res.stats.extra["unavailable"] == 1
+    assert link_row(conn, s5["link"]["id"])["poll_error"] is None
+    assert db.val(conn, "SELECT count(*) FROM notification WHERE kind = 'load_alarm'") == 0
+    marks = {r["negotiation_id"]: r["full_unavailable_at"] for r in db.rows(
+        conn, "SELECT negotiation_id, full_unavailable_at FROM ops.hh_response")}
+    assert marks == {"n3": T0, "n2": None, "n1": None}
+    for _ in range(2):                       # другой прогон и другие сутки: r-3 не запрашивается
+        rclock.advance(days=1)
+        n = len(f.calls)
+        res = collect(conn_factory, f, rclock)
+        assert res.ok and "/resumes/r-3" not in f.paths(n)
+    assert db.val(conn, "SELECT count(*) FROM ops.hh_response WHERE full_at IS NULL") == 1
+    assert db.val(conn, "SELECT used FROM ops.daily_quota WHERE key = 'hh_response_resume' AND day = %s",
+                  (rclock.now().astimezone(hh_responses.MSK).date(),)) in (None, 0)
 
 def test_s02_view_limit_keeps_responses_without_full(conn, conn_factory, s5, rclock):
     f = RespFake(cols={("9101", "response"): [[resp(1, T0 - timedelta(hours=1))]]},
