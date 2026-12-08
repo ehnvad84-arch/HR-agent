@@ -1,0 +1,420 @@
+"""one-step-upgrade S1, S2, S9, S10: scripts/upgrade.sh на временном репозитории с тегами v1.0.0…v1.4.1.
+
+Система не меняется: docker, systemctl, curl (кроме file://), trivy, tmux, ss и sudo — подменённые первыми в PATH,
+HOME — временный; hr.cli — подменённый python; update.sh в тегах — заглушка с заданным выходом. Каждый вызов
+подмены пишется в журнал calls.log."""
+import fcntl
+import os
+import pty
+import select
+import shutil
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_NOSYSTEM": "1"}
+TAGS = ("v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1")
+ENV_EXAMPLE = """# Переменные окружения
+# --- база
+DATABASE_URL=postgresql://ruware:<пароль>@db:5432/ruware_hr
+SECRETS_KEY=
+# --- языковая модель
+LLM_BASE_URL=
+LLM_API_KEY=
+LLM_MODEL=
+# --- эмбеддинги
+EMBED_BASE_URL=
+EMBED_MODEL=
+"""
+ENV_OLD = "DATABASE_URL='postgresql://ruware:метка-секрет@127.0.0.1:5432/ruware_hr'\nSECRETS_KEY='k'\n"
+ENV_FULL = ENV_OLD + "LLM_BASE_URL=\nLLM_API_KEY=\nLLM_MODEL=\nEMBED_BASE_URL=\nEMBED_MODEL='BAAI/bge-m3'\n"
+UPDATE_STUB = """#!/usr/bin/env bash
+echo "update.sh $*" >> "$CALLS"
+exit "${UPDATE_RC:-0}"
+"""
+FAKE_PY = """#!/usr/bin/env bash
+shift 2
+echo "hr.cli $*" >> "$CALLS"
+case "$1" in
+  job-done) exit "${JOB_DONE_RC:-6}" ;;
+esac
+"""
+# подмены системных команд: журнал вызова и ответ по переменным окружения теста
+FAKES = {
+    "systemctl": """unit="${@: -1}"
+case " $* " in
+  *" is-enabled "*) [[ " ${ENABLED:-} " == *" $unit "* ]] && { echo enabled; exit 0; }; echo disabled; exit 1 ;;
+esac""",
+    "curl": """for a in "$@"; do case "$a" in file://*) exec {real} "$@" ;; esac; done
+case " $* " in
+  *"/embeddings "*) [ -n "${{TEI_UP:-}}" ] || exit 7
+                    echo '{{"object":"list","data":[{{"object":"embedding","embedding":[0.1],"index":0}}]}}' ;;
+  *) exit 7 ;;
+esac""",
+    "tmux": """[ "${1:-}" = new ] || exit 0
+shift
+while [ $# -gt 0 ]; do
+  case "$1" in -A|-d) shift ;; -s) shift 2 ;; -c) cd "$2"; shift 2 ;; *) break ;; esac
+done
+export TMUX=fake
+exec "$@"
+""",
+    "docker": "exit 0",
+    "trivy": "exit 0",
+    "ss": "exit 0",
+    "sudo": "exit 99",
+}
+CHANGING = ("update.sh", " enable ", "daemon-reload", "systemctl --user start", "docker pull", "docker run",
+            "docker start", "docker rm", "hr.cli run ", "sudo")
+
+
+def _git(cwd, *args):
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, env={**os.environ, **GIT_ENV})
+
+
+def _write(path: Path, text: str, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def _release(src, tag):
+    _write(src / "VERSION", tag + "\n")
+    _git(src, "add", "-A")
+    _git(src, "commit", "-qm", tag)
+    _git(src, "tag", tag)
+
+
+@pytest.fixture
+def up(tmp_path):
+    src = tmp_path / "src"
+    _git(tmp_path, "init", "-q", "-b", "main", str(src))
+    _write(src / ".gitignore", ".venv\n.venvs/\n.releases/\nupdate.conf\n.env\n")
+    _write(src / "server/requirements.txt", "fastapi==1\n")
+    _release(src, "v1.0.0")
+    for tag in TAGS:
+        _write(src / "server/scripts/update.sh", UPDATE_STUB + f"# {tag}\n", 0o755)
+        if tag == "v1.4.1":
+            shutil.copy(SCRIPTS / "upgrade.sh", src / "server/scripts/upgrade.sh")
+            _write(src / ".env.example", ENV_EXAMPLE)
+        _release(src, tag)
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "clone", "-q", "--bare", str(src), str(origin))
+
+    root = tmp_path / "inst"
+    _git(tmp_path, "clone", "-q", str(origin), str(root))
+    _git(root, "checkout", "-q", "--detach", "v1.3.0")
+    calls = tmp_path / "calls.log"
+    for tag in ("v1.3.0", "v1.4.1"):
+        _write(root / "server/.venvs" / tag / "bin/python", FAKE_PY, 0o755)
+    (root / "server/.venv").symlink_to(".venvs/v1.3.0")
+    _write(root / "server/.env", ENV_OLD, 0o600)
+    backup = tmp_path / "backup"
+    conf = _write(root / "server/update.conf", f"""TIMERS="ruware-hh-daily.timer"
+STOP_CMD="echo stop >> {calls}"
+START_CMD="echo start >> {calls}"
+BACKUP_DIR="{backup}"
+""", 0o600)
+    fake = tmp_path / "fakebin"
+    real_curl = shutil.which("curl")
+    for name, body in FAKES.items():
+        body = body.format(real=real_curl) if name == "curl" else body
+        _write(fake / name, f'#!/usr/bin/env bash\necho "{name} $*" >> "$CALLS"\n{body}\n', 0o755)
+
+    def env_of(env):
+        return {"PATH": f"{fake}:{os.environ['PATH']}", "HOME": str(tmp_path / "home"), "TMPDIR": str(tmp_path),
+                "CALLS": str(calls), "LANG": "C.UTF-8", **GIT_ENV, **env}
+
+    def run(*args, script=SCRIPTS / "upgrade.sh", input=None, **env):
+        p = subprocess.run(["bash", str(script), *args], cwd=root, env=env_of(env), capture_output=True, text=True,
+                           input=input, timeout=60)
+        return p.returncode, p.stdout + p.stderr
+
+    def head():
+        return subprocess.run(["git", "describe", "--tags", "--exact-match", "HEAD"], cwd=root,
+                              capture_output=True, text=True).stdout.strip()
+
+    run.root, run.src, run.origin, run.calls, run.backup, run.conf = root, src, origin, calls, backup, conf
+    run.fake, run.env_of, run.head = fake, env_of, head
+    return run
+
+
+def _calls(up):
+    return up.calls.read_text(encoding="utf-8") if up.calls.exists() else ""
+
+
+def _changes(up):
+    return [line for line in _calls(up).splitlines() if any(c in line for c in CHANGING)]
+
+
+def _unchanged(up):
+    assert _changes(up) == []
+    assert up.head() == "v1.3.0"
+    assert (up.root / "server/.env").read_text(encoding="utf-8") == ENV_OLD
+    assert os.readlink(up.root / "server/.venv") == ".venvs/v1.3.0"
+
+
+def _at_latest(up):
+    """Установка уже на v1.4.1: код, ссылка venv, .env со всеми именами."""
+    _git(up.root, "checkout", "-q", "--detach", "v1.4.1")
+    (up.root / "server/.venv").unlink()
+    (up.root / "server/.venv").symlink_to(".venvs/v1.4.1")
+    (up.root / "server/.env").write_text(ENV_FULL, encoding="utf-8")
+
+
+def _pty(up, args, answers=(), *, path=None, **env):
+    """Запуск в терминале: ответы — по появлению вопроса в выводе. Возврат: код, вывод."""
+    e = up.env_of(env)
+    if path:
+        e["PATH"] = path
+    master, slave = pty.openpty()
+    p = subprocess.Popen(["bash", str(SCRIPTS / "upgrade.sh"), *args], cwd=up.root, env=e, stdin=slave,
+                         stdout=slave, stderr=slave, start_new_session=True)
+    os.close(slave)
+    out, pos, todo = b"", 0, list(answers)
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if select.select([master], [], [], 0.1)[0]:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+            text = out.decode("utf-8", "replace")
+            while todo and todo[0][0] in text[pos:]:
+                pos = text.index(todo[0][0], pos) + len(todo[0][0])
+                os.write(master, todo.pop(0)[1].encode() + b"\n")
+        elif p.poll() is not None:
+            break
+    os.close(master)
+    return p.wait(timeout=30), out.decode("utf-8", "replace")
+
+
+def test_s1_plan_from_v130_to_latest(up):
+    code, out = up(input="н\n")
+    assert code == 1, out
+    assert "стоит v1.3.0 → поставлю v1.4.1" in out
+    commit = subprocess.run(["git", "rev-parse", "v1.4.1^{commit}"], cwd=up.root, capture_output=True,
+                            text=True).stdout.strip()
+    assert commit in out
+    for what in ("служба bge-m3", "строки server/.env", "код и база", "таймер ночного пересчёта",
+                 "таймер опроса откликов", "переоценка базы"):
+        assert what in out
+    assert "проверю после обновления" in out
+    assert "Начать? [д/Н]" in out and "Отменено, ничего не менялось" in out
+
+
+def test_s1_answer_no_changes_nothing(up):
+    code, out = up(input="н\n")
+    assert code == 1, out
+    _unchanged(up)
+    assert not list(up.backup.glob("upgrade-*.txt"))
+
+
+def test_s1_yes_no_question_report_written(up):
+    code, out = up("--yes")
+    assert code == 3, out
+    assert "Начать?" not in out
+    reports = list(up.backup.glob("upgrade-*.txt"))
+    assert len(reports) == 1
+    assert reports[0].stat().st_mode & 0o777 == 0o600
+    text = reports[0].read_text(encoding="utf-8")
+    assert "было: v1.3.0" in text and "осталось руками" in text
+    assert f"отчёт: {reports[0]}" in out
+    assert "метка-секрет" not in out and "метка-секрет" not in text and "метка-секрет" not in _calls(up)
+    assert not list(up.root.parent.glob("ruware-upgrade.*")), "временная копия из тега удаляется"
+
+
+def test_s1_reports_keep_last_ten(up):
+    up.backup.mkdir()
+    for i in range(12):
+        _write(up.backup / f"upgrade-20260101-0000{i:02d}.txt", "старый\n", 0o600)
+    assert up("--yes")[0] == 3
+    reports = sorted(p.name for p in up.backup.glob("upgrade-*.txt"))
+    assert len(reports) == 10
+    assert "upgrade-20260101-000000.txt" not in reports and "upgrade-20260101-000002.txt" not in reports
+
+
+def test_s2_latest_shows_steps_by_fact(up):
+    _at_latest(up)
+    code, out = up(input="н\n", TEI_UP="1", ENABLED="ruware-reembed-night.timer", JOB_DONE_RC="0")
+    assert code == 1, out
+    assert "Установлена последняя версия v1.4.1" in out
+    status = {line[2:].split(": ", 1)[0]: line.split(": ", 1)[1] for line in out.splitlines()
+              if line.startswith("  ") and ": " in line}
+    assert status["служба bge-m3 (поиск по смыслу)"] == "уже сделано"
+    assert status["строки server/.env"] == "уже сделано"
+    assert status["код и база (update.sh)"] == "уже сделано"
+    assert status["таймер ночного пересчёта векторов"] == "уже сделано"
+    assert status["таймер опроса откликов hh"] == "нужно"
+    assert status["таймеры в TIMERS update.conf"].startswith("нужно")
+    assert status["переоценка базы, один раз"] == "уже сделано"
+    assert "hr.cli job-done rescore_all --after-crossing v1.4.0" in _calls(up)
+    assert _changes(up) == []
+
+
+def test_s2_latest_all_done_no_question(up):
+    _at_latest(up)
+    conf = up.conf.read_text(encoding="utf-8").replace(
+        'TIMERS="ruware-hh-daily.timer"', 'TIMERS="ruware-hh-daily.timer ruware-reembed-night.timer '
+        'ruware-hh-responses.timer"')
+    up.conf.write_text(conf, encoding="utf-8")
+    code, out = up(TEI_UP="1", ENABLED="ruware-reembed-night.timer ruware-hh-responses.timer", JOB_DONE_RC="0")
+    assert code == 0, out
+    assert "Установлена последняя версия v1.4.1" in out and "Начать?" not in out
+    assert "нужно" not in out
+    assert _changes(up) == []
+    assert len(list(up.backup.glob("upgrade-*.txt"))) == 1
+
+
+def test_s9_github_unavailable(up):
+    _git(up.root, "remote", "set-url", "origin", str(up.root.parent / "нет.git"))
+    code, out = up("--yes")
+    assert code == 1, out
+    assert "GitHub" in out and "2.1" in out
+    _unchanged(up)
+
+
+@pytest.mark.parametrize("what", ["root", "env", "backup"])
+def test_s9_no_write_access_refused_before_changes(up, what):
+    target = {"root": up.root, "env": up.root / "server/.env", "backup": up.backup}[what]
+    if what == "backup":
+        up.backup.mkdir()
+    mode = target.stat().st_mode & 0o777
+    target.chmod(0o500 if target.is_dir() else 0o400)
+    try:
+        code, out = up("--yes")
+    finally:
+        target.chmod(mode)
+    assert code == 1, out
+    assert f"нет записи в {target}" in out
+    _unchanged(up)
+    assert not (up.backup / ".upgrade.lock").exists()
+
+
+def test_s9_below_v110_refused(up):
+    _git(up.root, "checkout", "-q", "--detach", "v1.0.0")
+    code, out = up("--yes")
+    assert code == 1 and "раздел 2" in out, out
+    assert _changes(up) == []
+
+
+def test_s9_venv_not_symlink_refused(up):
+    link = up.root / "server/.venv"
+    link.unlink()
+    link.mkdir()
+    code, out = up("--yes")
+    assert code == 1 and "не ссылка" in out and "раздел 2" in out, out
+    assert _changes(up) == []
+
+
+@pytest.mark.parametrize("args", [["--force"], ["--yes", "v1.4.1"], ["-y"]])
+def test_unknown_key_exit_2(up, args):
+    code, out = up(*args)
+    assert code == 2 and "использование" in out
+    assert _calls(up) == ""
+
+
+def test_update_conf_missing_exit_2(up):
+    up.conf.unlink()
+    code, out = up("--yes")
+    assert code == 2 and "2.6" in out
+
+
+def test_update_conf_writable_by_others_exit_2(up):
+    up.conf.chmod(0o666)
+    code, out = up("--yes")
+    assert code == 2 and "chmod 600" in out
+
+
+def test_s10_lock_busy(up):
+    up.backup.mkdir()
+    with open(up.backup / ".upgrade.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        code, out = up("--yes")
+    assert code == 1, out
+    assert "tmux attach -t ruware-upgrade" in out
+    _unchanged(up)
+
+
+def test_s1_old_copy_runs_latest_tag_script(up):
+    """Таблица шагов — от последней версии: запуск копией старой версии исполняет upgrade.sh последнего тега."""
+    _write(up.src / "server/scripts/upgrade.sh",
+           '#!/usr/bin/env bash\necho "upgrade.sh из тега v1.4.2, повтор=$RUWARE_UPGRADE_REEXEC $*"\n', 0o755)
+    _release(up.src, "v1.4.2")
+    _git(up.origin, "fetch", "-q", str(up.src), "refs/tags/*:refs/tags/*")
+    code, out = up("--yes")
+    assert code == 0, out
+    assert "upgrade.sh из тега v1.4.2, повтор=1 --yes" in out
+
+
+def test_s10_tty_asks_about_tmux(up):
+    code, out = _pty(up, [], [("Запустить в tmux", "н"), ("Начать?", "н")])
+    assert code == 1, out
+    assert "Запустить в tmux (обрыв SSH не прервёт обновление)? [Д/н]" in out
+    assert "tmux new" not in _calls(up)
+    _unchanged(up)
+
+
+def test_s10_tmux_runs_inner_without_lock_conflict(up):
+    """Подменённый tmux исполняет команду: внутренний запуск идёт до плана, своего замка не встречает."""
+    code, out = _pty(up, [], [("Запустить в tmux", ""), ("Начать?", "н")])
+    assert code == 1, out
+    assert "tmux new -A -s ruware-upgrade" in _calls(up)
+    assert "уже запущен" not in out
+    assert out.count("Запустить в tmux") == 1
+    assert "стоит v1.3.0 → поставлю v1.4.1" in out and "Отменено" in out
+
+
+def test_s10_yes_tmux_without_question(up):
+    code, out = _pty(up, ["--yes"])
+    assert code == 3, out
+    assert "Запустить в tmux" not in out
+    tm = [line for line in _calls(up).splitlines() if line.startswith("tmux ")]
+    assert len(tm) == 1 and tm[0].startswith("tmux new -A -s ruware-upgrade") and tm[0].endswith(" --yes")
+    assert "уже запущен" not in out and "отчёт:" in out
+
+
+def test_s10_no_tmux_warns_and_continues(up, tmp_path):
+    """tmux нет: PATH — подмены без tmux и ссылки на системные команды, кроме tmux."""
+    (up.fake / "tmux").unlink()
+    sysbin = tmp_path / "sysbin"
+    sysbin.mkdir()
+    for d in os.environ["PATH"].split(":"):
+        if not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            if name != "tmux" and not os.path.lexists(sysbin / name) and not (up.fake / name).exists():
+                (sysbin / name).symlink_to(os.path.join(d, name))
+    code, out = _pty(up, [], [("Начать?", "н")], path=f"{up.fake}:{sysbin}")
+    assert code == 1, out
+    assert "tmux нет (sudo apt install tmux)" in out
+    assert "стоит v1.3.0 → поставлю v1.4.1" in out
+
+
+def test_s10_hangup_at_question_goes_to_log(up):
+    """Обрыв SSH на вопросе: вывод — в upgrade.log, вопрос без ответа — отказ, ничего не менялось."""
+    e = up.env_of({"TMUX": "уже внутри"})
+    master, slave = pty.openpty()
+    p = subprocess.Popen(["bash", str(SCRIPTS / "upgrade.sh")], cwd=up.root, env=e, stdin=slave, stdout=slave,
+                         stderr=slave, start_new_session=True)
+    os.close(slave)
+    out = b""
+    deadline = time.time() + 60
+    while "Начать?" not in out.decode("utf-8", "replace") and time.time() < deadline:
+        if select.select([master], [], [], 0.1)[0]:
+            out += os.read(master, 65536)
+    os.close(master)
+    os.killpg(p.pid, signal.SIGHUP)
+    assert p.wait(timeout=30) == 1
+    log = (up.backup / "upgrade.log").read_text(encoding="utf-8")
+    assert "обрыв SSH" in log and "Отменено" in log
+    _unchanged(up)
