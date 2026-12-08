@@ -7,13 +7,15 @@
 <!-- Перезаписывается в конце каждой сессии и итерации. Здесь всё, что нужно следующей сессии с чистым контекстом. -->
 
 - Этап: 2 — разработка (Гейт 1 пройден 2026-12-08: выбор человека «один скрипт», работа автономно до выпуска v1.4.1; plan-reviewer — approve, 16 замечаний внесены)
-- Последнее сделанное: T5 — шаги `update` (`do_update`, `portal_up`), `timer_*` (`do_timer`), `timers_conf`
-  (`do_timers_conf`, `conf_add_timers`), `rescore_all` (`do_rescore_all`) в `upgrade.sh`; `FAILED` — update.sh не
-  прошёл (цикл шагов прерывается, выход 1 после отчёта); вывод update.sh — `UPDATE_OUT` → раздел «вывод update.sh»
-  в отчёте; таблицы юнитов — `TIMER_SERVICE_DESC`/`TIMER_DESC`/`TIMER_SPEC`, образец — `TIMER_SAMPLE`
-- Следующий шаг: T6 — проверки и отчёт: `hr.cli version`, `hh-selftest`, проба векторов, `GET /models`,
-  `list-timers`, постоянные строки «руками», `job-record upgrade --stats` (digest — константа `TEI_DIGEST`, итог
-  trivy — `TEI_TRIVY`); `TIMERS` в памяти обновляется после дозаписи (`do_timers_conf`) — для проверки таймеров
+- Последнее сделанное: T6 — проверки после шагов (`check_version`, `check_hh`, `check_vectors`, `check_model`,
+  `check_timers`; при `FAILED` не идут), журнал установки `hr job-record upgrade --stats` (`--failed` при `FAILED`),
+  итог шагов — `STEP_RES[шаг]` = done/already/manual/failed, постоянная строка `ALWAYS` в конце «осталось руками»
+  (выход 3 не даёт), строка «образ bge-m3: …@digest, веса, trivy» в отчёте
+- Следующий шаг: T7 — сквозные: настоящий `update.sh` в тегах v1.3.0 → v1.4.1, повтор, SIGHUP во время
+  `rescore_all`, убитый `update.sh`, замок `STEPS` против «Ручных шагов» `CHANGELOG.md`. Подмена hr.cli в
+  фикстуре теперь отвечает и на `version` (`VERSION` из `../VERSION`, `PENDING`), `hh-selftest` (`HH_CLOSED`,
+  `HH_FAIL`), подменённый `systemctl list-timers` — включённые + `LISTED` (умолчание `ruware-hh-daily.timer`),
+  `curl …/models` — `LLM_MODELS`/`LLM_DOWN`, stdin curl — в `$CALLS.curlcfg`
 - Устройство `upgrade.sh` для следующих задач: действия шагов — `do_step` (`case` по имени шага); строка `STEPS` — `шаг|с версии|раздел|что`; проверка «уже сделано» —
   `status_<шаг>` (таймеры — `status_timer <job>`, юниты в `TIMER_UNIT`), ставит `ST` = done/need/manual/after и
   `ST_NOTE`; статус проверяется заново прямо перед шагом; отчёт — массивы `DONE`/`ALREADY`/`CHECKED`/`MANUAL`
@@ -120,3 +122,23 @@
   правки `.env` нет перезапуска — проверки статуса были с T2). Доказательство: `pytest tests/test_upgrade.py
   tests/test_update.py` — 98 passed; полный `pytest` — 1070 passed in 247.94s; JS — pass 539, fail 0; `ruff check .`
   — All checks passed!; `bash -n scripts/upgrade.sh` — ок
+- 2026-12-08 · T6 · `server/scripts/upgrade.sh`: после шагов (если update.sh прошёл) — `hr.cli version` (код =
+  `LATEST` и «неприменённых нет», иначе «руками 3»); `hr.cli hh-selftest` разбором строк: нет «hh отвечает, токен
+  действует» — «руками 9.2 … hh-auth», «Отклики … ЗАКРЫТЫ» — «руками 9.2: у учётки hh нет групп <группы>», «Поиск …
+  ЗАКРЫТ» — 9.2, в «проверено» — только «Услуга API …» и «Просмотров резюме …» (счётчики для 9.5); векторы (цель ≥
+  v1.2.0): по `EMBED_BASE_URL`, пуст при ответившей службе — «руками 7.3», не отвечает — 7.1 (если 7.1 уже есть — не
+  дублируется); модель — если `LLM_BASE_URL` задан: `curl -sf -m 10 -K - <url>/models`, ключ строкой `header =
+  "Authorization: Bearer …"` из stdin, `LLM_MODEL` среди `"id"` — иначе «руками 7.5»; `systemctl --user list-timers
+  --no-legend` — таймеры STEPS для `LATEST` и все из `TIMERS` (после дозаписи), нет — «руками 7.4/9.3»; журнал
+  установки `hr.cli job-record upgrade --stats '{from,to,steps:{шаг:итог},tei_digest,bge_revision,trivy}'`; отчёт —
+  постоянная строка «руками: 7.5, 8.2, 8.4 (…funnel-carry), 9.1 (…), 9.5 (…), 9.6 (…)» последней в «осталось
+  руками» и строка образа@digest, весов, trivy. 15 тестов `test_s8_*` и `test_s6_update_fails_no_checks_*` ·
+  коммит «T6: …» · отклонения/допущения: постоянная строка выхода 3 не даёт (иначе «всё прошло — выход 0» из
+  критерия недостижим); при `FAILED` проверки не идут (стоит прежняя версия), журнал — `job-record --failed`;
+  ошибка `job-record` без `FAILED` — «руками 3»; текст ошибки `hh-selftest` в отчёт не идёт (только группы и
+  счётчики, спека «Безопасность»); значения `.env` (адреса, модель) в отчёт не пишутся; в фикстуре `ENV_FULL` теперь
+  с `EMBED_BASE_URL='http://127.0.0.1:8081/v1'` (иначе «всё сделано» давало 7.3), проверки «trivy не вызывался» —
+  по строкам `trivy …` журнала (в `job-record` есть ключ `"trivy"`). Красное: `pytest tests/test_upgrade.py` — 14
+  failed, 72 passed. Доказательство: `pytest tests/test_upgrade.py tests/test_update.py` — 112 passed; полный
+  `pytest` — 1084 passed in 292.93s; JS — pass 539, fail 0; `ruff check .` — All checks passed!; `bash -n
+  scripts/upgrade.sh` — ок

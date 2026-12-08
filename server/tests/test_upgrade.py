@@ -4,6 +4,7 @@
 HOME — временный; hr.cli — подменённый python; update.sh в тегах — заглушка с заданным выходом. Каждый вызов
 подмены пишется в журнал calls.log."""
 import fcntl
+import json
 import os
 import pty
 import re
@@ -33,7 +34,8 @@ EMBED_BASE_URL=
 EMBED_MODEL=
 """
 ENV_OLD = "DATABASE_URL='postgresql://ruware:метка-секрет@127.0.0.1:5432/ruware_hr'\nSECRETS_KEY='k'\n"
-ENV_FULL = ENV_OLD + "LLM_BASE_URL=\nLLM_API_KEY=\nLLM_MODEL=\nEMBED_BASE_URL=\nEMBED_MODEL='BAAI/bge-m3'\n"
+ENV_FULL = ENV_OLD + ("LLM_BASE_URL=\nLLM_API_KEY=\nLLM_MODEL=\nEMBED_BASE_URL='http://127.0.0.1:8081/v1'\n"
+                      "EMBED_MODEL='BAAI/bge-m3'\n")
 UPDATE_STUB = """#!/usr/bin/env bash
 echo "update.sh $*" >> "$CALLS"
 if [ "${UPDATE_RC:-0}" != 0 ]; then
@@ -50,6 +52,17 @@ case "$1" in
   job-done) exit "${JOB_DONE_RC:-6}" ;;
   run) [ -z "${RUN_BUSY:-}" ] || { echo "$2: ошибка — уже идёт"; exit 1; }
        echo "$2: готово"; echo "  просмотрено 5, новых 0, изменилось 2" ;;
+  version) echo "версия кода: $(cat ../VERSION) от 01.12.2026"; echo "миграций применено: 14"
+           [ -z "${PENDING:-}" ] || { echo "не применены: 015_x.sql"; exit 3; }; echo "неприменённых нет" ;;
+  hh-selftest) [ -z "${HH_FAIL:-}" ] || { echo "hh-selftest: токен hh не действует"; exit 1; }
+       echo "hh отвечает, токен действует."; echo "Поиск по базе резюме через API: открыт."
+       if [ -n "${HH_CLOSED:-}" ]; then
+         echo "Отклики hh через API: ЗАКРЫТЫ — нет групп method_access: 1 «Работа с откликами», 3 «Резюме" \
+           "откликнувшихся». Отклики в воронку не придут; доступ даёт администратор аккаунта hh."
+       else echo "Отклики hh через API: открыты."; fi
+       echo "Услуга API: Доступ к базе (api_resume_access, остаток 23000, до 2027-01-01)."
+       echo "Просмотров резюме на сегодня осталось: через API 300, на сайте 50."
+       [ -z "${HH_CLOSED:-}" ] || exit 1 ;;
 esac
 """
 # подмены системных команд: журнал вызова и ответ по переменным окружения теста
@@ -58,6 +71,9 @@ FAKES = {
     "systemctl": """unit="${@: -1}"
 units="$HOME/.config/systemd/user"
 case " $* " in
+  # активные таймеры: включённые и LISTED (по умолчанию — таймер вечернего сбора установки)
+  *" list-timers "*) for u in ${ENABLED:-} ${LISTED-ruware-hh-daily.timer} $(cat "$CALLS.enabled" 2>/dev/null); do
+                       echo "Tue 2026-12-08 02:30:00 MSK 5h left - - $u ${u%.timer}.service"; done ;;
   *" is-enabled "*) { [[ " ${ENABLED:-} " == *" $unit "* ]] || grep -qxF "$unit" "$CALLS.enabled" 2>/dev/null; } \\
                       && { echo enabled; exit 0; }; echo disabled; exit 1 ;;
   *" show "*) [ ! -e "$units/$unit" ] || echo "$units/$unit" ;;
@@ -71,6 +87,9 @@ case " $* " in
   *"/embeddings "*) [ -n "$up" ] || exit 7
                     echo '{{"object":"list","data":[{{"object":"embedding","embedding":[0.1],"index":0}}]}}' ;;
   *"/health "*) [ -n "$up" ] || exit 7 ;;
+  # модели: настройки curl (ключ) — из stdin в $CALLS.curlcfg, не в журнал вызовов
+  *"/models "*) cat > "$CALLS.curlcfg"; [ -z "${{LLM_DOWN:-}}" ] || exit 7
+                echo '{{"object":"list","data":[{{"id":"'"${{LLM_MODELS:-t-lite:2.1}}"'","object":"model"}}]}}' ;;
   *"/api/version "*) [ -n "${{API_VERSION:-}}" ] || exit 7; echo '{{"version":"'"$API_VERSION"'"}}' ;;
   *) exit 7 ;;
 esac""",
@@ -574,6 +593,10 @@ def _docker(up):
     return [line for line in _calls(up).splitlines() if line.startswith("docker ")]
 
 
+def _trivy(up):
+    return [line for line in _calls(up).splitlines() if line.startswith("trivy ")]
+
+
 def _path_without(up, tmp_path, name):
     """PATH: подмены без name и ссылки на системные команды, кроме name."""
     (up.fake / name).unlink()
@@ -610,7 +633,7 @@ def test_s4_conf_example_tei_commented():
 def test_s4_service_answers_no_docker(up):
     code, out = up("--yes", TEI_UP="1", DOCKER_OK="1")
     assert "служба bge-m3 (поиск по смыслу): уже сделано" in out, out
-    assert _docker(up) == [] and "trivy" not in _calls(up)
+    assert _docker(up) == [] and not _trivy(up)
 
 
 def test_s4_pull_and_run_by_digest_localhost_only(up):
@@ -757,7 +780,7 @@ def test_s4_stopped_container_started_without_pull(up, state):
     docker = _docker(up)
     assert "docker start ruware-bge-m3" in docker, out
     assert not [line for line in docker if line.startswith(("docker pull", "docker run", "docker rm"))]
-    assert "trivy" not in _calls(up)
+    assert not _trivy(up)
     assert "служба bge-m3" in _report(up).split("уже сделано:")[0]
 
 
@@ -973,3 +996,148 @@ def test_s6_interrupted_update_marker_runs_update(up):
     _write(up.root / ".releases/updating", "v1.3.0 v1.4.1\n")
     code, out = up("--yes", TEI_UP="1", ENABLED=BOTH_TIMERS, JOB_DONE_RC="0")
     assert "update.sh v1.4.1" in _calls(up), out
+
+
+# --- S8, S2: проверки и отчёт — hr.cli version, hh-selftest, векторы, модель, list-timers, job-record
+ALWAYS = ("руками: 7.5, 8.2, 8.4 (если был откат через v1.3.0 — funnel-carry), 9.1 (пороги комментариев), "
+          "9.5 (расход hh на следующий день), 9.6 (мануалы рекрутерам)")
+ALL_DONE = {"TEI_UP": "1", "ENABLED": BOTH_TIMERS, "JOB_DONE_RC": "0"}
+
+
+def _all_done(up):
+    _at_latest(up)
+    _timers_full(up)
+
+
+def test_s8_latest_all_done_checks_and_report(up):
+    _all_done(up)
+    code, out = up(**ALL_DONE)
+    assert code == 0, out
+    assert "Установлена последняя версия v1.4.1" in out
+    assert _changes(up) == []
+    calls = _calls(up)
+    for c in ("hr.cli version", "hr.cli hh-selftest", "systemctl --user list-timers"):
+        assert c in calls, c
+    report = _report(up)
+    checked = report.split("проверено:")[1].split("осталось руками")[0]
+    assert "v1.4.1" in checked and "неприменённых" in checked
+    assert "отклики hh через API открыты" in checked and "Просмотров резюме на сегодня осталось" in checked
+    assert "служба векторов отвечает" in checked
+    for unit in ("ruware-hh-daily.timer", *BOTH_TIMERS.split()):
+        assert f"таймер {unit}" in checked
+    assert ALWAYS in report.split("осталось руками")[1]
+    assert re.search(r"^  руками \d", report, re.M) is None, "постоянная строка выход 3 не даёт"
+
+
+def test_s8_latest_timer_not_enabled_step_runs(up):
+    _all_done(up)
+    _sample(up)
+    code, out = up("--yes", TEI_UP="1", ENABLED="ruware-reembed-night.timer", JOB_DONE_RC="0")
+    assert code == 0, out
+    assert "systemctl --user enable --now ruware-hh-responses.timer" in _calls(up)
+    assert "таймер ruware-hh-responses.timer" in _report(up).split("проверено:")[1]
+
+
+def test_s8_wanted_timer_not_active_manual(up):
+    _at_latest(up)
+    code, out = up("--yes", TEI_UP="1", JOB_DONE_RC="0")
+    assert code == 3, out
+    report = _report(up)
+    for unit in BOTH_TIMERS.split():
+        assert re.search(rf"руками 7\.4/9\.3: таймер {re.escape(unit)} не запущен", report), report
+    assert "руками 7.4/9.3: таймер ruware-hh-daily.timer" not in report
+
+
+def test_s8_timers_line_unit_not_active_manual(up):
+    _all_done(up)
+    code, out = up(**ALL_DONE, LISTED="")
+    assert code == 3, out
+    assert "руками 7.4/9.3: таймер ruware-hh-daily.timer не запущен" in _report(up)
+
+
+def test_s8_hh_responses_closed_manual_92(up):
+    _all_done(up)
+    code, out = up(**ALL_DONE, HH_CLOSED="1")
+    assert code == 3, out
+    report = _report(up)
+    assert "руками 9.2: у учётки hh нет групп 1 «Работа с откликами», 3 «Резюме откликнувшихся»" in report
+
+
+def test_s8_hh_selftest_fails_manual_hh_auth(up):
+    _all_done(up)
+    code, out = up(**ALL_DONE, HH_FAIL="1")
+    assert code == 3, out
+    line = [ln for ln in _report(up).splitlines() if "руками 9.2" in ln]
+    assert line and "hh-auth" in line[0]
+
+
+def test_s8_version_pending_manual_3(up):
+    _all_done(up)
+    code, out = up(**ALL_DONE, PENDING="1")
+    assert code == 3, out
+    assert "руками 3: hr.cli version" in _report(up)
+
+
+@pytest.mark.parametrize("how", ["missing", "down"])
+def test_s8_model_not_in_list_or_down_manual_75(up, how):
+    _all_done(up)
+    (up.root / "server/.env").write_text(ENV_FULL.replace("LLM_BASE_URL=\n", "LLM_BASE_URL='http://llm.local/v1'\n")
+                                         .replace("LLM_MODEL=\n", "LLM_MODEL='t-lite:2.1'\n"), encoding="utf-8")
+    env = {"LLM_MODELS": "qwen-2"} if how == "missing" else {"LLM_DOWN": "1"}
+    code, out = up(**ALL_DONE, **env)
+    assert code == 3, out
+    assert "руками 7.5: модел" in _report(up)
+    assert "curl -s" in _calls(up) and "llm.local/v1/models" in _calls(up)
+
+
+def test_s8_model_ok_key_via_stdin_not_args(up):
+    _all_done(up)
+    (up.root / "server/.env").write_text(
+        ENV_FULL.replace("LLM_BASE_URL=\n", "LLM_BASE_URL='http://llm.local/v1'\n")
+        .replace("LLM_API_KEY=\n", "LLM_API_KEY='метка-секрет-ключ'\n")
+        .replace("LLM_MODEL=\n", "LLM_MODEL='t-lite:2.1'\n"), encoding="utf-8")
+    code, out = up(**ALL_DONE)
+    assert code == 0, out
+    report = _report(up)
+    assert "модель" in report.split("проверено:")[1].split("осталось руками")[0]
+    model_calls = [ln for ln in _calls(up).splitlines() if "/models" in ln]
+    assert model_calls and all(" -K - " in ln for ln in model_calls)
+    assert "метка-секрет-ключ" in (up.calls.parent / "calls.log.curlcfg").read_text(encoding="utf-8")
+    for text in (out, report, _calls(up)):
+        assert "метка-секрет" not in text
+    assert "t-lite" not in report and "llm.local" not in report, "значения .env в отчёт не пишутся"
+
+
+def test_s8_embed_base_url_empty_with_service_manual_73(up):
+    _all_done(up)
+    (up.root / "server/.env").write_text(
+        ENV_FULL.replace("EMBED_BASE_URL='http://127.0.0.1:8081/v1'\n", "EMBED_BASE_URL=\n"), encoding="utf-8")
+    code, out = up(**ALL_DONE)
+    assert code == 3, out
+    assert "руками 7.3: EMBED_BASE_URL пуст, а служба bge-m3 отвечает" in _report(up)
+
+
+def test_s8_always_lines_in_report_with_manual(up):
+    code, out = up("--yes")
+    assert code == 3, out
+    assert ALWAYS in _report(up) and ALWAYS in out
+
+
+def test_s8_job_record_digest_revision_trivy(up):
+    code, out = up("--yes", DOCKER_OK="1", TRIVY_HIGH="3")
+    rec = [ln for ln in _calls(up).splitlines() if ln.startswith("hr.cli job-record upgrade --stats ")]
+    assert len(rec) == 1, out
+    stats = json.loads(rec[0].split(" --stats ", 1)[1])
+    assert stats["tei_digest"] == _const("TEI_DIGEST") and stats["bge_revision"] == _const("BGE_REVISION")
+    assert stats["trivy"] == "critical 0, high 3"
+    assert stats["from"] == "v1.3.0" and stats["steps"]["tei"] == "done" and stats["steps"]["update"] == "done"
+    report = _report(up)
+    assert f"{TEI_IMAGE}@{_const('TEI_DIGEST')}" in report and "trivy: critical 0, high 3" in report
+
+
+def test_s6_update_fails_no_checks_job_record_failed(up):
+    code, out = up("--yes", UPDATE_RC="1")
+    assert code == 1, out
+    calls = _calls(up)
+    assert "hr.cli hh-selftest" not in calls and "list-timers" not in calls
+    assert "hr.cli job-record upgrade --failed" in calls

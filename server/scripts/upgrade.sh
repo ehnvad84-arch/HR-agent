@@ -623,19 +623,142 @@ if [ -n "$todo" ] && [ -z "$YES" ]; then
 fi
 
 # --- Шаги: статус проверяется заново прямо перед шагом — по факту на этот момент
+declare -A STEP_RES=()  # итог шагов для журнала установки: done | already | manual | failed
 for s in "${WANTED[@]}"; do
   IFS='|' read -r name _ sect what <<<"$s"
   step_status "$name"
   case "$ST" in
-    done) ALREADY+=("$what") ;;
-    manual) left "$sect" "$what${ST_NOTE:+ — $ST_NOTE}" ;;
-    need|after) do_step "$name" "$sect" "$what" ;;
+    done) ALREADY+=("$what"); STEP_RES[$name]=already ;;
+    manual) left "$sect" "$what${ST_NOTE:+ — $ST_NOTE}"; STEP_RES[$name]=manual ;;
+    need|after)
+      nd="${#DONE[@]}"; nm="${#MANUAL[@]}"
+      do_step "$name" "$sect" "$what"
+      if [ -n "$FAILED" ]; then STEP_RES[$name]=failed
+      elif [ "${#MANUAL[@]}" -gt "$nm" ]; then STEP_RES[$name]=manual
+      elif [ "${#DONE[@]}" -gt "$nd" ]; then STEP_RES[$name]=done
+      else STEP_RES[$name]=already
+      fi ;;
   esac
   [ -z "$FAILED" ] || break  # update.sh не прошёл — дальше не идём (S6)
 done
 
-# --- Отчёт файлом рядом с копией базы (600, хранятся 10 последних)
+# --- Проверки (S8): кодом установки, .env — только в окружение вызова; что не прошло — «осталось руками»
+# с разделом. update.sh не прошёл — не проверяем: стоит прежняя версия (S6)
+manual_has() { [[ " ${MANUAL[*]-} " == *"руками $1"* ]]; }
+check_version() {  # hr.cli version: код — LATEST, неприменённых миграций нет (раздел 3)
+  local out rc=0 code
+  out="$(hr version 2>&1)" || rc=$?
+  code="$(sed -n 's/^версия кода: \(v[0-9][0-9.]*\).*/\1/p' <<<"$out" | head -n 1)"
+  if [ "$code" = "$LATEST" ] && grep -qx 'неприменённых нет' <<<"$out"; then
+    CHECKED+=("hr.cli version: $LATEST, неприменённых миграций нет")
+  elif [ -z "$code" ]; then
+    left 3 "hr.cli version не ответил (выход $rc) — база недоступна? cd server; .venv/bin/python -m hr.cli version"
+  elif [ "$code" != "$LATEST" ]; then
+    left 3 "hr.cli version: код $code, а не $LATEST — повторите upgrade.sh"
+  else
+    left 3 "hr.cli version: есть неприменённые миграции — повторите upgrade.sh; не пройдёт — вывод разработчику"
+  fi
+}
+check_hh() {  # hh-selftest: токен, отклики (группы 1 и 3), поиск; в отчёт — только группы и счётчики (9.2)
+  local out groups line
+  out="$(hr hh-selftest 2>&1)" || true
+  if ! grep -q '^hh отвечает, токен действует' <<<"$out"; then
+    left 9.2 "hh-selftest: hh не ответил или токен не действует — пройдите hh-auth заново и повторите hh-selftest"
+    return
+  fi
+  if grep -q '^Отклики hh через API: ЗАКРЫТЫ' <<<"$out"; then
+    groups="$(sed -n 's/^Отклики hh через API: ЗАКРЫТЫ — нет групп method_access: \(.*\)\. Отклики в воронку.*/\1/p' \
+      <<<"$out" | head -n 1)"
+    left 9.2 "у учётки hh нет групп ${groups:-1 и 3} — отклики hh через API закрыты, доступ даёт администратор аккаунта hh"
+  else
+    CHECKED+=("hh-selftest: hh отвечает, отклики hh через API открыты")
+  fi
+  if grep -q '^Поиск по базе резюме через API: ЗАКРЫТ' <<<"$out"; then
+    left 9.2 "поиск по базе резюме hh через API закрыт — нужна услуга доступа к базе резюме (вопрос к менеджеру hh)"
+  fi
+  while IFS= read -r line; do CHECKED+=("hh-selftest: $line"); done \
+    < <(grep -E '^(Услуга API|Просмотров резюме)' <<<"$out" || true)
+}
+check_vectors() {  # служба векторов отвечает; адрес в .env есть (7.1, 7.3)
+  local url
+  url="$(env_val EMBED_BASE_URL)"
+  if [ -n "$url" ] && tei_up "$url"; then
+    CHECKED+=("служба векторов отвечает (EMBED_BASE_URL)")
+  elif [ -z "$url" ] && tei_up "http://127.0.0.1:$TEI_PORT/v1"; then
+    manual_has "7.3: EMBED_BASE_URL" || left 7.3 "EMBED_BASE_URL пуст, а служба bge-m3 отвечает — допишите" \
+      "EMBED_BASE_URL='http://127.0.0.1:$TEI_PORT/v1' в server/.env и перезапустите портал"
+  else
+    manual_has 7.1 || left 7.1 "служба векторов не отвечает$([ -n "$url" ] && echo ' по EMBED_BASE_URL') —" \
+      "docker ps, docker logs $TEI_NAME; поиск по смыслу выключен до службы"
+  fi
+}
+check_model() {  # модель, если настроена: GET <LLM_BASE_URL>/models за 10 с, в списке LLM_MODEL (7.5).
+  # Ключ — настройкой curl из stdin (-K -), не в аргументах: аргументы видны в ps
+  local url key model body
+  url="$(env_val LLM_BASE_URL)"
+  [ -n "$url" ] || return 0
+  key="$(env_val LLM_API_KEY)"; model="$(env_val LLM_MODEL)"
+  key="${key//\\/\\\\}"; key="${key//\"/\\\"}"
+  body="$( { [ -z "$key" ] || printf 'header = "Authorization: Bearer %s"\n' "$key"; } \
+    | curl -sf -m 10 -K - "${url%/}/models" 8>&- 2>/dev/null)" || true
+  key=""
+  if [ -z "$body" ]; then
+    left 7.5 "модель (LLM_BASE_URL) не ответила на GET /models за 10 с — объяснения пока по шаблону"
+  elif grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$body" | sed 's/.*"\([^"]*\)"$/\1/' \
+      | grep -qxF -- "$model"; then
+    CHECKED+=("модель: LLM_MODEL есть в списке моделей LLM_BASE_URL")
+  else
+    left 7.5 "модели из LLM_MODEL нет в списке GET /models по LLM_BASE_URL — проверьте имя модели"
+  fi
+}
+check_timers() {  # активны таймеры, нужные по STEPS для LATEST, и все из TIMERS (7.4/9.3)
+  local name u listed units=()
+  while IFS='|' read -r name _; do
+    case "$name" in timer_*) units+=("${TIMER_UNIT[${name#timer_}]}.timer") ;; esac
+  done < <(wanted_steps)
+  for u in ${TIMERS:-}; do [[ " ${units[*]-} " == *" $u "* ]] || units+=("$u"); done
+  [ "${#units[@]}" != 0 ] || return 0
+  if ! command -v systemctl >/dev/null; then
+    left 7.4/9.3 "таймеры ${units[*]}: нет systemctl — проверьте запуск своим способом"; return
+  fi
+  listed="$(systemctl --user list-timers --no-legend 8>&- 2>/dev/null || true)"
+  for u in "${units[@]}"; do
+    if awk -v u="$u" '{for (i = 1; i <= NF; i++) if ($i == u) f = 1} END {exit !f}' <<<"$listed"; then
+      CHECKED+=("таймер $u: запущен (systemctl --user list-timers)")
+    else
+      left 7.4/9.3 "таймер $u не запущен (нет в systemctl --user list-timers) — systemctl --user enable --now $u"
+    fi
+  done
+}
+if [ -z "$FAILED" ]; then
+  check_version
+  check_hh
+  ver_gt v1.2.0 "$LATEST" || check_vectors
+  check_model
+  check_timers
+fi
+
+# Журнал установки (S4, S8): строка «upgrade» в истории задач «Схемы» — было, стало, шаги, образ, веса, trivy
 NOW_V="$(head_ver)"
+json_s() { local v="${1//\\/\\\\}"; v="${v//\"/\\\"}"; printf '"%s"' "$v"; }
+stats="{\"from\":$(json_s "$CUR"),\"to\":$(json_s "${NOW_V:-$CUR}"),\"steps\":{"
+sep=""
+for s in "${WANTED[@]}"; do
+  IFS='|' read -r name _ <<<"$s"
+  [ -n "${STEP_RES[$name]-}" ] || continue
+  stats+="$sep$(json_s "$name"):$(json_s "${STEP_RES[$name]}")"; sep=","
+done
+stats+="},\"tei_digest\":$(json_s "$TEI_DIGEST"),\"bge_revision\":$(json_s "$BGE_REVISION"),\"trivy\":$(json_s "$TEI_TRIVY")}"
+if [ -n "$FAILED" ]; then
+  hr job-record upgrade --failed --error "update.sh не прошёл" --stats "$stats" >/dev/null 2>&1 || true
+elif ! hr job-record upgrade --stats "$stats" >/dev/null 2>&1; then
+  left 3 "журнал установки не записан (hr.cli job-record upgrade) — база недоступна?"
+fi
+
+# --- Отчёт файлом рядом с копией базы (600, хранятся 10 последних)
+# постоянные ручные шаги: их по факту не проверить; выход 3 не дают
+ALWAYS="руками: 7.5, 8.2, 8.4 (если был откат через v1.3.0 — funnel-carry), 9.1 (пороги комментариев), 9.5 (расход hh\
+ на следующий день), 9.6 (мануалы рекрутерам)"
 REPORT="$BACKUP_DIR/upgrade-$(date +%Y%m%d-%H%M%S).txt"
 section() {  # $1 заголовок, дальше строки
   local h="$1"
@@ -649,7 +772,8 @@ section() {  # $1 заголовок, дальше строки
   section "сделано" ${DONE[@]+"${DONE[@]}"}
   section "уже сделано" ${ALREADY[@]+"${ALREADY[@]}"}
   section "проверено" ${CHECKED[@]+"${CHECKED[@]}"}
-  section "осталось руками (раздел ОБНОВЛЕНИЕ_портала.md)" ${MANUAL[@]+"${MANUAL[@]}"}
+  section "осталось руками (раздел ОБНОВЛЕНИЕ_портала.md)" ${MANUAL[@]+"${MANUAL[@]}"} "$ALWAYS"
+  echo "образ bge-m3: $TEI_IMAGE@$TEI_DIGEST ($TEI_TAG), веса BAAI/bge-m3 $BGE_REVISION, trivy: $TEI_TRIVY"
   if [ -n "$UPDATE_OUT" ] && [ -f "$UPDATE_OUT" ]; then
     echo "вывод update.sh:"
     sed 's/^/  /' "$UPDATE_OUT"
