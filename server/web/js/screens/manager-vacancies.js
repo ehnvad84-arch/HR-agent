@@ -35,19 +35,19 @@ export function renderList(box, ctx) {
 function suitableRow(row, env) {
   return h("div.li", { style: "cursor:default;align-items:flex-start" },
     face(row, { size: "md" }),
-    h("div", { style: "flex:1;min-width:0" }, h("div", { style: "font-weight:600" }, h("a.link", { href: personHref(row.person_id) }, personName(row))),
+    h("div", { style: "flex:1;min-width:0" }, h("div", { style: "font-weight:600" }, h("a.link", { href: personHref(row.person_id, row.role_profile_id) }, personName(row))),
       h("div.sub", [row.city, row.role_title].filter(Boolean).join(" · ") || "—")),
     h("div", { style: "display:grid;gap:4px;justify-items:center" }, scoreBadge(row.score), myScoreChip(row)),
     handoffControl({ api: env.api, signal: env.signal, session: env.session, person: row, existing: env.handed.get(row.person_id) || null, short: true, variant: "tint" }));
 }
 
-function stageColumn(stage, total) {
+function stageColumn(stage, total, role = null) {
   const summary = stageSummary(stage, total);
   return h("section.stage", { class: summary.empty ? "empty" : null },
     h("div.top", h("h3.nm", stage.title), h("span.cnt", summary.countText),
       h("span.meter", { "aria-hidden": "true" }, h("i", { style: `width:${summary.pct}%` })), h("span.days", summary.avgText)),
     stage.people.length ? h("div.cards", stage.people.map((p) => h("div.mini",
-      h("a.open", { href: personHref(p.person_id), "data-tip": "Открыть досье" }, h("div.namewrap", face(p, { small: true }), h("b", personName(p))), h("span", dayText(p.days))),
+      h("a.open", { href: personHref(p.person_id, role), "data-tip": "Открыть досье" }, h("div.namewrap", face(p, { small: true }), h("b", personName(p))), h("span", dayText(p.days))),
       personNote(p) ? h("div.t2", { style: "margin-top:4px" }, personNote(p)) : null))) : null);
 }
 
@@ -94,7 +94,7 @@ export function renderPage(box, ctx) {
       h("div.split",
         h("div", h("h2.sechead", "Подходящие"), rows.length ? h("div.list", rows.map((r) => suitableRow(r, env))) : emptyCard("Подходящих пока нет: агент копит людей по этой должности")),
         h("div", h("h2.sechead", "Воронка"), h("p.hint", { style: "margin:0 6px 8px" }, "Этапы и заметки отдела персонала. Контактов здесь нет, переводит по этапам отдел персонала."),
-          funnel.stages.map((s) => stageColumn(s, total)),
+          funnel.stages.map((s) => stageColumn(s, total, vacancy.role_profile_id)),
           total === 0 ? h("p.hint", { style: "margin:10px 6px" }, "В воронке пока никого: отдел персонала берёт в работу тех, кого вы передали.") : null)),
     ];
   }, { signal });

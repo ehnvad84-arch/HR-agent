@@ -92,7 +92,7 @@ code{font:.92em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:
 .seg button{font:inherit;font-size:14px;font-weight:500;border:0;background:transparent;color:var(--ink2);
   padding:7px 14px;border-radius:9px;cursor:pointer;white-space:nowrap;transition:.18s}
 .seg button:focus-visible{outline-offset:-2px}
-.seg button.on,.seg button[aria-selected="true"]{background:var(--card);color:var(--ink);font-weight:600;
+.seg button.on,.seg button[aria-selected="true"],.seg button[aria-pressed="true"]{background:var(--card);color:var(--ink);font-weight:600;
   box-shadow:0 1px 3px rgba(0,0,0,.12)}
 .seg .badge{display:inline-block;margin-left:6px;font-size:11px;font-weight:700;color:var(--muted)}
 .seg .badge:empty{display:none}
@@ -761,3 +761,15 @@ a.bookmark:active{cursor:grabbing}
 .note:focus-visible{outline:2px solid var(--blue-ink);outline-offset:2px}
 .errorcard:focus-visible{outline:2px solid var(--blue-ink);outline-offset:2px}
 .note.flush{margin-bottom:0}
+
+/* --------------------------------- досье по месту открытия и поиск по фамилии (hh-integration S10, S11) --------------------------------- */
+.tools .seg{margin:0}
+.seg button:focus-visible{outline:2px solid var(--blue-ink)}
+details.others>summary{font-weight:600;font-size:15px;padding:2px 0}
+details.others>summary:focus-visible,details.other>summary:focus-visible{outline:2px solid var(--blue-ink);outline-offset:2px;border-radius:6px}
+details.others[open]>summary{margin-bottom:2px}
+details.other{border-top:.5px solid var(--sep);padding-top:8px}
+details.other>summary{padding:4px 0 8px;font-weight:550}
+details.other[open]>summary{color:var(--ink)}
+details.other>.card{box-shadow:none;border:.5px solid var(--sep);margin-bottom:8px}
+.li .sub .chip{margin-left:4px}

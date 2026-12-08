@@ -94,7 +94,8 @@ def funnel(conn: psycopg.Connection, vacancy_id: int, now: datetime) -> dict:
     отметок. left — выбывшие (отказ, «вышел») с последней отметкой: её тоже отменяют (S16). Ниже — «Отобраны
     агентом» (в отчёт не входят). Чтение ничего не пишет: у вакансии без набора
     (заведена v1.2.0 и закрыта до выпуска) показываются 8 стандартных этапов."""
-    v = one(conn, "SELECT id, title, state, opened_at, headcount FROM vacancy WHERE id = %s", (vacancy_id,))
+    v = one(conn, """SELECT id, title, state, opened_at, headcount, role_profile_id FROM vacancy
+                     WHERE id = %s""", (vacancy_id,))
     if not v:
         raise NotFound
     st = stages.current_set(conn, vacancy_id)

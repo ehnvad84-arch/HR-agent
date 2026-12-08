@@ -267,7 +267,7 @@ export function render(box, ctx) {
     h("div.pickrow",
       canMove && !closed ? h("input.pick", { type: "checkbox", "aria-label": selectLabel(personName(person)), dataset: { id: person.candidate_id },
         onChange: (event) => afterPick(funnel, togglePick(selection, stage.slot, person.candidate_id, event.target.checked)) }) : null,
-      h("a.open", { href: personHref(person.person_id), title: "Открыть досье", "data-tip": "Открыть досье" },
+      h("a.open", { href: personHref(person.person_id, funnel.vacancy.role_profile_id), title: "Открыть досье", "data-tip": "Открыть досье" },
         h("div.namewrap", face(person, { small: true }), h("b", personName(person))),
         h("span", dayText(person.days)))),
     last ? h("span.lastmark", lastMarkText(last)) : null,
@@ -322,7 +322,7 @@ export function render(box, ctx) {
         const take = h("button.b.sm.fill", { type: "button", "aria-label": `Взять в работу: ${personName(p)}`,
           onClick: () => takePick(funnel, p, take) }, "Взять в работу");
         return h("div.mini", { style: "cursor:default" },
-          h("a.open", { href: personHref(p.person_id), title: "Открыть досье" },
+          h("a.open", { href: personHref(p.person_id, funnel.vacancy.role_profile_id), title: "Открыть досье" },
             h("div.namewrap", face(p, { small: true }), h("b", personName(p))),
             h("span", typeof p.days === "number" ? `сигнал ${p.days === 0 ? "сегодня" : `${p.days} дн. назад`}` : "")),
           originMark(p.origin),
@@ -336,7 +336,7 @@ export function render(box, ctx) {
     if (!block) return null;
     return h("details.agentblock", h("summary", block.title),
       h("div.cards", block.rows.map((row) => h("div.mini", { style: "cursor:default" },
-        h("a.open", { href: personHref(row.person.person_id), title: "Открыть досье" },
+        h("a.open", { href: personHref(row.person.person_id, funnel.vacancy.role_profile_id), title: "Открыть досье" },
           h("div.namewrap", face(row.person, { small: true }), h("b", personName(row.person))),
           h("span", row.text)),
         row.person.last_mark ? h("span.lastmark", lastMarkText(row.person.last_mark)) : null,

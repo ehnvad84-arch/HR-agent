@@ -44,3 +44,9 @@ export function buildStalledClose({ target, reason, comment = "", min }) {
   const built = buildMark({ slot: target.slot, outcome: "refused", reason, comment, min });
   return built.ok ? { ok: true, vacancyId: target.vacancyId, payload: built.payload } : built;
 }
+
+/** S10: query досье из карточки сигнала: должность сигнала этого человека с наибольшим баллом, иначе своя должность сигнала. */
+export function signalRole(row) {
+  const id = row && (row.focus_role_profile_id || row.role_profile_id);
+  return id ? { role: id } : {};
+}

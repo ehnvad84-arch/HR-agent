@@ -59,6 +59,38 @@ export function explanationBlocks(text) {
 /** Для каких оценок просить модель (S7): разбор моделью уже сохранён — повторно не просим. */
 export const explainTargets = (matches) => (matches || []).filter((m) => m.model === "template");
 
+// ------------------------------------------------------------------ досье по месту открытия (hh-integration S10)
+
+/** Должность из адреса `#/person/<id>?role=<role_profile_id>`: только число, остальное не уходит в API. */
+export function roleParam(query) {
+  const value = query && query.role;
+  return typeof value === "string" && /^\d+$/.test(value) ? Number(value) : null;
+}
+
+/**
+ * Что показать сверху и что свернуть. focus — должность из адреса (даже не засчитанная), иначе лучшая по баллу
+ * (matches уже по убыванию балла). others — остальные засчитанные: «Ещё подходит: N».
+ */
+export function dossierMatches(data) {
+  const matches = data.matches || [];
+  const top = data.focus || matches[0] || null;
+  return {
+    top,
+    counted: Boolean(top) && top.counted !== false && typeof top.score === "number",
+    others: top ? matches.filter((m) => m.role_profile_id !== top.role_profile_id) : [],
+  };
+}
+
+/** Значок балла в шапке — по верхней должности; без должности в адресе — лучший балл человека. */
+export function headerScore(data) {
+  if (data.focus) return typeof data.focus.score === "number" ? data.focus.score : null;
+  return bestScore(data.person || {}, data.matches);
+}
+
+export const othersTitle = (count) => `Ещё подходит: ${count}`;
+export const otherRowText = (match) => `${match.role_title} · ${match.score}`;
+export const notCountedText = (title) => `По должности «${title}» не подходит: не совпали ни навыки, ни название`;
+
 // ------------------------------------------------------------------ лента изменений
 
 const EVENT_TITLES = {

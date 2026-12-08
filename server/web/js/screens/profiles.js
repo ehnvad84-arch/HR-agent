@@ -403,7 +403,7 @@ function editorScreen(box, ctx, id) {
       mount(previewBox, h("p.loading", "Считаю предпросмотр…"));
       try {
         const p = await api.get(`/api/profile/${pid}/preview`, { signal });
-        mount(previewBox, previewCard(p));
+        mount(previewBox, previewCard(p, id));
       } catch (error) {
         if (error && error.name === "AbortError") return;
         mount(previewBox, errorCard(error, { title: "Предпросмотр не получился" }));
@@ -510,9 +510,9 @@ function editorScreen(box, ctx, id) {
 }
 
 /** Предпросмотр (S26): сколько людей проходит порог сейчас и по новой версии, кто войдёт и кто выпадет. */
-function previewCard(p) {
+function previewCard(p, roleProfileId = null) {
   const rows = (list, className) => (list.length ? h("div.list", { style: "box-shadow:none;margin-top:6px" }, list.map((row) =>
-    h("a.li", { href: personHref(row.person_id) },
+    h("a.li", { href: personHref(row.person_id, roleProfileId) },
       h("div", h("div", { style: "font-weight:600" }, row.label || `Человек № ${row.person_id}`)),
       h("span.num", { class: className }, `${row.score_now} → ${row.score_new}`)))) : h("p.hint", { style: "margin:4px 0 0" }, "Никого."));
   return h("div.card.inset", { style: "margin-top:12px" }, h("div.t1", { style: "font-size:15px" }, previewText(p)),

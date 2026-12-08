@@ -140,6 +140,15 @@ def test_s2_board_gives_origin_of_pair(conn, api, clock):
     assert [(p["candidate_id"], p["origin"]) for p in f["left"]] == [(ids["gone"], "hh_response")]
 
 
+def test_s10_board_gives_role_profile_of_vacancy(conn, api):
+    """hh-integration S10: доска вакансии знает должность вакансии — по ней досье из воронки покажет разбор сверху."""
+    prof = profile(conn)
+    c, h, uid = api("recruiter")
+    vid = new_vacancy(conn, prof, uid)
+    f = c.get(f"/api/vacancy/{vid}/funnel").json()
+    assert f["vacancy"]["role_profile_id"] == prof["id"]
+
+
 def test_s16_board_lists_left_people_with_last_mark(conn, api, clock):
     """S16: отказ и «вышел» уводят человека с доски — он в блоке «Выбыли» с последней отметкой, её можно отменить."""
     prof = profile(conn)

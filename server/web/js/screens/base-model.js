@@ -92,6 +92,7 @@ export function parseState(query = {}) {
     q: text(query.q),
     vacancy: /^\d+$/.test(query.vacancy ?? "") ? query.vacancy : "",
     fit: /^[\w.-]{1,64}$/.test(query.fit ?? "") ? query.fit : "",   // код портрета из «Базы должностей»: подходящие под одну должность (S49)
+    by: query.by === "name" ? "name" : "",   // hh-integration S11: поиск по фамилии вместо поиска по смыслу (только отдел персонала)
   };
 }
 
@@ -107,6 +108,7 @@ export function stateToQuery(state) {
   if (state.q) query.q = state.q;
   if (state.vacancy) query.vacancy = state.vacancy;
   if (state.fit) query.fit = state.fit;
+  if (state.by) query.by = state.by;
   return query;
 }
 
@@ -118,6 +120,10 @@ const clean = (query) => Object.fromEntries(Object.entries(query).filter(([, v])
  */
 export function apiRequest(state) {
   const q = state.q.trim();
+  if (state.by === "name") {   // S11: другой запрос и другая выдача; фильтры и сортировка таблицы не действуют
+    const problem = nameProblem(q);
+    return problem ? { kind: "idle", text: problem } : { kind: "name", path: "/api/base", query: { by: "name", q } };
+  }
   if (q) return { kind: "search", path: "/api/search", query: { q } };
   const order = { sort: state.sort, dir: state.dir, page: state.page };
   if (state.vacancy) {
@@ -145,4 +151,50 @@ export function pageInfo({ total, page, page_size: size, items }) {
   const pages = size > 0 ? Math.max(1, Math.ceil(total / size)) : 1;
   const shown = (items || []).length;
   return { shown, total, text: `Показано ${shown} из ${total}`, page, pages, hasPrev: page > 0, hasNext: page + 1 < pages };
+}
+
+// ------------------------------------------------------------------ hh-integration S11: поиск по фамилии
+
+export const NAME_PLACEHOLDER = "Фамилия или фамилия и имя";
+export const NAME_MIN = 2;
+export const NAME_HINT = "Поиск по фамилии: от 2 букв, «ё» и «е» не различаются. Ищутся только люди, чьё ФИО известно порталу.";
+export const NAME_EMPTY = "Никого не нашли. Ищутся только люди, чьё ФИО известно порталу: отклики, открытые контакты, кандидаты";
+export const NAME_SHORT = `Введите не меньше ${NAME_MIN} букв фамилии`;
+
+/** Подсказка вместо запроса: поле пустое — общая, слишком короткое — «не меньше 2 букв»; годится — пустая строка. */
+export function nameProblem(q) {
+  const text = String(q ?? "").trim().replace(/\s+/g, " ");
+  if (!text) return NAME_HINT;
+  return text.length < NAME_MIN ? NAME_SHORT : "";
+}
+
+/** «Найдено по фамилии: 3»; если выдача обрезана — сколько показано. */
+export function nameFoundText(data) {
+  const shown = (data.items || []).length;
+  if (!shown) return "";
+  return data.total > shown ? `Показано ${shown} из ${data.total}: уточните фамилию` : `Найдено по фамилии: ${shown}`;
+}
+
+const STAGE_END = { failed: "не прошёл", refused: "отказался", passed: "вышел на работу" };
+const WHERE_NOW = { watched: "в базе, ведётся особо", dropped: "в базе, категорически нет" };
+
+/**
+ * Строка выдачи по фамилии: под именем — город и название резюме, ниже — «где сейчас». Этап кандидата по каждой
+ * вакансии; origin — откуда пара в воронке («отклик hh» / «добавлен с hh» рисует экран через originChip).
+ */
+export function nameRowInfo(item) {
+  const sub = [item.city, item.title].filter(Boolean).join(" · ");
+  if (item.where === "candidate") {
+    const stages = item.stages || [];
+    return { sub, lines: stages.length
+      ? stages.map((s) => ({ text: `кандидат: «${s.title}», этап «${s.stage}»${STAGE_END[s.outcome] ? ` · ${STAGE_END[s.outcome]}` : ""}`, origin: s.origin ?? null }))
+      : [{ text: "кандидат: ни в одной вакансии", origin: null }] };
+  }
+  return { sub, lines: [{ text: WHERE_NOW[item.where] || "в базе", origin: null }] };
+}
+
+/** Должность для ссылки на досье (S10): из «подходящих» (?vacancy=, ?fit=) — по ней; из общей таблицы — лучший балл, без должности. */
+export function rowRole(state, row) {
+  if (state.by === "name" || !(state.vacancy || state.fit)) return null;
+  return row && row.role_profile_id ? row.role_profile_id : null;
 }

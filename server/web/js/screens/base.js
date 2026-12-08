@@ -4,13 +4,16 @@
 import { h, mount } from "../dom.js";
 import { absoluteDay } from "../format.js";
 import { chip, face, personHref, personName } from "../people.js";
+import { hasFullBase } from "../nav-model.js";
 import { handoffControl, loadHandoffMap } from "../handoff.js";
 import { loadResumesButton } from "../hh-load.js";
 import { hashFor } from "../router.js";
 import { emptyCard, errorCard, loadingLine } from "../ui.js";
+import { originChip } from "./hh-model.js";
 import {
-  WHERE_VALUES, apiRequest, ariaSort, columnTitle, filtersActive, fitBarText, fitEmptyText, fitRoleTitle, nextSort, pageInfo, parseState,
-  pausedText, similarityText, sourceTitle, vectorsPendingText, stateToQuery, tableColumns, whereTitle,
+  NAME_EMPTY, NAME_HINT, NAME_PLACEHOLDER, WHERE_VALUES, apiRequest, ariaSort, columnTitle, filtersActive, fitBarText, fitEmptyText,
+  fitRoleTitle, nameFoundText, nameRowInfo, nextSort, pageInfo, parseState, pausedText, rowRole, similarityText, sourceTitle,
+  vectorsPendingText, stateToQuery, tableColumns, whereTitle,
 } from "./base-model.js";
 
 const DEBOUNCE_MS = 400;
@@ -21,7 +24,9 @@ export function render(box, ctx) {
   const canHandoff = ctx.session.can("handoff.create");   // руководитель: «Передать» в строке
   let hasMy = false;            // есть личные поправки: колонка «Мой балл» после «Балла», сортировка по ней по умолчанию
   let handed = new Map();       // человек → его последняя передача: бейдж вместо кнопки
+  const canByName = hasFullBase(ctx.session.user, (permission) => ctx.session.can(permission));   // S11: поиск по фамилии — только отдел персонала
   let state = parseState(ctx.query);
+  if (!canByName && state.by) state = { ...state, by: "" };
   let current = null;           // AbortController последнего запроса: новый запрос отменяет прежний
   let loadTimer = null;
   let typing = null;
@@ -30,22 +35,38 @@ export function render(box, ctx) {
   let lastItems = [];           // последняя выдача: название должности для плашки, если профили ещё не пришли
   let profiles = [];            // действующие профили: полный список подразделений и должностей для выпадающих списков
 
+  const SEMANTIC_HINT = "Поиск по смыслу: опишите словами, кто нужен, например «схемотехник Altium». Показывается список по близости; фильтры таблицы в нём не действуют.";
+  /** Подписи поля и подсказка под ним — по способу поиска (S11). */
+  const drawMode = () => {
+    const byName = state.by === "name";
+    search.placeholder = byName ? NAME_PLACEHOLDER : "Опишите, кто нужен: разработчик печатных плат";
+    search.setAttribute("data-tip", byName ? "search-name" : "search");
+    searchLabel.textContent = byName ? "Поиск по фамилии" : "Поиск по смыслу";
+    searchHint.textContent = byName ? NAME_HINT : SEMANTIC_HINT;
+    for (const button of modeButtons) button.setAttribute("aria-pressed", String(button.dataset.by === state.by));
+    for (const button of modeButtons) button.classList.toggle("on", button.dataset.by === state.by);
+  };
+
   const syncUrl = () => window.history.replaceState(null, "", hashFor("base", {}, stateToQuery(state)));
 
   // ---------------------------------------------------------------- каркас
 
   const search = h("input.search", { id: "base-q", type: "search", name: "q", value: state.q, "data-tip": "search",
     placeholder: "Опишите, кто нужен: разработчик печатных плат", autocomplete: "off" });
+  const searchLabel = h("label.sr-only", { for: "base-q" }, "Поиск по смыслу");
   const found = h("span.hint", { role: "status" });
   const vacancyBar = h("div");
   const resetButton = h("button.b", { type: "button", onClick: () => resetAll() }, "Сбросить");
+  // S11: переключатель способа поиска — только у отдела персонала; у руководителя подразделения его нет
+  const modeButtons = canByName ? [["", "По смыслу"], ["name", "По фамилии"]].map(([by, title]) =>
+    h("button", { type: "button", "aria-pressed": "false", dataset: { by }, onClick: () => setBy(by) }, title)) : [];
+  const modeSwitch = canByName ? h("div.seg", { role: "group", "aria-label": "Способ поиска" }, modeButtons) : null;
   const tools = h("form.tools", { role: "search" },
-    h("label.sr-only", { for: "base-q" }, "Поиск по смыслу"), search,
+    modeSwitch, searchLabel, search,
     h("button.b.fill", { type: "submit" }, "Найти"), resetButton,
     // «Загрузить резюме» — только с правом settings.edit; после запуска ход виден в полосе под вкладками
     loadResumesButton({ api, signal, session: ctx.session }), found);
-  const searchHint = h("p.hint", { style: "margin:-4px 6px 12px" },
-    "Поиск по смыслу: опишите словами, кто нужен, например «схемотехник Altium». Показывается список по близости; фильтры таблицы в нём не действуют.");
+  const searchHint = h("p.hint", { style: "margin:-4px 6px 12px" });
   const searchBox = h("div", { "aria-live": "polite" });
   const vectorsHint = h("p.hint", { style: "margin:-8px 6px 12px", role: "status" });
 
@@ -168,9 +189,15 @@ export function render(box, ctx) {
     search.focus();
   }
   function resetAll() {
-    state = parseState({});
+    state = { ...parseState({}), by: state.by };   // способ поиска остаётся
     search.value = "";
     changed();
+  }
+  function setBy(by) {   // S11: «По смыслу» / «По фамилии»; текст запроса остаётся, выдача — по новому способу
+    if (state.by === by) return;
+    state = { ...state, by, page: 0 };
+    changed();
+    search.focus();
   }
   function resetFit() {   // «Показать всех»: убрать отбор по должности, остальные фильтры остаются
     state = { ...state, fit: "", page: 0 };
@@ -182,6 +209,7 @@ export function render(box, ctx) {
   }
   function changed() {
     syncUrl();
+    drawMode();
     drawHeaders();
     drawFilters();
     load();
@@ -208,9 +236,10 @@ export function render(box, ctx) {
   const dash = (value) => (value === null || value === undefined || value === "" ? "—" : value);
 
   function rowFor(row) {
-    const open = () => ctx.go("person", { id: row.person_id });
+    const role = rowRole(state, row);   // S10: из «подходящих» досье откроется с разбором этой должности сверху
+    const open = () => ctx.go("person", { id: row.person_id }, role ? { role } : {});
     const tr = h("tr.trow", { onClick: (event) => { if (!event.target.closest("a, button")) open(); } },
-      h("td.name", h("span.namewrap", face(row, { size: "md" }), h("a.link", { href: personHref(row.person_id) }, personName(row)))),
+      h("td.name", h("span.namewrap", face(row, { size: "md" }), h("a.link", { href: personHref(row.person_id, role) }, personName(row)))),
       h("td", dash(row.city)), h("td", dash(row.role_title)), h("td.hint", dash(row.dept)),
       h("td.num", dash(row.score)), hasMy ? h("td.num", { "data-tip": "my-score" }, dash(row.my_score)) : null, h("td", pill(row.where)),
       h("td", (row.sources || []).map(sourceTitle).join(", ") || "—"),
@@ -291,13 +320,48 @@ export function render(box, ctx) {
       : emptyCard("Похожих нет, попробуйте другими словами"));
   }
 
+  /** S11: выдача по фамилии — как у поиска по смыслу, но под именем «где сейчас» с этапами и пометкой «отклик hh» / «добавлен с hh». */
+  function showName(data) {
+    tableBox.hidden = true;
+    searchBox.hidden = false;
+    vectorsHint.hidden = true;
+    found.textContent = nameFoundText(data);
+    const items = data.items || [];
+    mount(searchBox, items.length
+      ? h("div.list", items.map((row) => {
+        const info = nameRowInfo(row);
+        return h("a.li", { href: personHref(row.person_id) },
+          face(row, { size: "md" }),
+          h("div", h("div", { style: "font-weight:600" }, personName(row)),
+            info.sub ? h("div.sub", info.sub) : null,
+            info.lines.map((line) => {
+              const mark = originChip(line.origin);
+              return h("div.sub", line.text, mark ? [" ", chip(mark.text, mark.tone)] : null);
+            })));
+      }))
+      : emptyCard(NAME_EMPTY));
+  }
+
+  /** S11: запрос не уходит — поле пустое или слишком короткое; на экране подсказка. */
+  function showIdle(text) {
+    tableBox.hidden = true;
+    searchBox.hidden = false;
+    vectorsHint.hidden = true;
+    found.textContent = "";
+    mount(searchBox, text === NAME_HINT ? null : h("p.hint", { role: "status", style: "margin:4px 6px" }, text));
+  }
+
   function failed(error, retry) {
     found.textContent = "";
     vectorsHint.hidden = true;
-    const embedDown = Boolean(state.q) && Boolean(error) && (error.code === "embed" || error.status === 503);
+    if (state.by === "name" && error && error.status === 422) {   // S11: слишком короткий или длинный запрос — подсказка, а не сбой
+      showIdle(error.message || "Запрос не подходит");
+      return;
+    }
+    const embedDown = state.by !== "name" && Boolean(state.q) && Boolean(error) && (error.code === "embed" || error.status === 503);
     const card = embedDown ? errorCard(error, { title: "Поиск по смыслу недоступен" }) : errorCard(error, { onRetry: retry });   // S8
     if (embedDown) card.append(h("div.btns", h("button.b", { type: "button", onClick: clearSearch }, "Очистить поиск")));
-    if (state.q) {
+    if (state.q || state.by === "name") {
       tableBox.hidden = true;
       searchBox.hidden = false;
       mount(searchBox, card);
@@ -316,16 +380,23 @@ export function render(box, ctx) {
     signal.addEventListener("abort", () => controller.abort(), { once: true });
     clearTimeout(loadTimer);
     const request = apiRequest(state);
+    if (request.kind === "idle") {   // S11: запроса к API нет
+      current = null;
+      box.removeAttribute("aria-busy");
+      showIdle(request.text);
+      return;
+    }
     box.setAttribute("aria-busy", "true");
     loadTimer = setTimeout(() => {
       if (current !== controller) return;
-      if (request.kind === "search") { searchBox.hidden = false; tableBox.hidden = true; mount(searchBox, loadingLine()); }
+      if (request.kind === "search" || request.kind === "name") { searchBox.hidden = false; tableBox.hidden = true; mount(searchBox, loadingLine()); }
       else mount(tbody, h("tr", h("td.hint", { colspan: headerCells.length }, "Загружаю…")));
     }, 300);
     try {
       const data = await api.get(request.path, { query: request.query, signal: controller.signal });
       if (current !== controller) return;
       if (request.kind === "search") showSearch(data);
+      else if (request.kind === "name") showName(data);
       else showTable(data);
     } catch (error) {
       if (current !== controller || (error && error.name === "AbortError")) return;
@@ -341,6 +412,7 @@ export function render(box, ctx) {
   // ---------------------------------------------------------------- старт
 
   mount(box, tools, searchHint, vectorsHint, searchBox, tableBox);
+  drawMode();
   vectorsHint.hidden = true;
   searchBox.hidden = true;
   buildHeaders();

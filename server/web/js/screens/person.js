@@ -16,8 +16,8 @@ import { chip, face, personName, scoreBadge, templateChip } from "../people.js";
 import { hashFor } from "../router.js";
 import { announce, downloadBlob, emptyCard, errorLine, mountAsync, sheet, toast } from "../ui.js";
 import {
-  bestScore, confidenceInfo, decisionTitle, explainTargets, explanationBlocks, featureRows, headerTitle, periodText,
-  personState, socialInfo, timeline,
+  confidenceInfo, decisionTitle, dossierMatches, explainTargets, explanationBlocks, featureRows, headerScore, headerTitle,
+  notCountedText, otherRowText, othersTitle, periodText, personState, roleParam, socialInfo, timeline,
 } from "./person-model.js";
 
 // ------------------------------------------------------------------ мелкие части
@@ -152,7 +152,7 @@ function headerCard(data, env) {
   ].filter(Boolean);
   const sources = [...new Set(obs.map((o) => o.source_title).filter(Boolean))].join(", ");
   return h("section.card",
-    h("div.row", scoreBadge(bestScore(person, matches)), face(person),
+    h("div.row", scoreBadge(headerScore(data)), face(person),
       h("div.grow", h("h2.t1", headerTitle(person)),
         cabinet ? h("div.t2", "Просмотр записан в журнал доступа") : null,
         h("div.t2", [sources ? `источник: ${sources}` : null, `карточка ${person.person_id}`].filter(Boolean).join(" · ")),
@@ -240,8 +240,11 @@ function socialCard(social, env) {
 
 // ------------------------------------------------------------------ правая колонка
 
-/** Блок разбора одного профиля: текст шаблона, пометка или «Агент пишет разбор…». Возвращает {el, set(reply)}. */
-function explainSlot(match, cached, llmOn = true) {
+/**
+ * Блок разбора одного профиля: текст шаблона, пометка или «Агент пишет разбор…». Возвращает {el, set(text, by), pending()}.
+ * deferred — свёрнутая должность (S10): модель просим только по раскрытию, до того и в печати — шаблон из досье.
+ */
+function explainSlot(match, cached, llmOn = true, deferred = false) {
   const el = h("div.explain", { "aria-live": "polite" });
   const set = (text, by) => {
     el.removeAttribute("aria-busy");
@@ -252,10 +255,10 @@ function explainSlot(match, cached, llmOn = true) {
     mount(el, h("div.t2", "Агент пишет разбор…"));
   };
   if (cached) set(cached.text, cached.by);
-  else if (match.model === "template" && !llmOn) set(match.explanation, "template");   // флаг выключен (S12): сразу шаблон
+  else if (match.model === "template" && (!llmOn || deferred)) set(match.explanation, "template");   // флаг выключен (S12) или ждёт раскрытия: шаблон
   else if (match.model === "template") pending();
   else set(match.explanation, "model");
-  return { el, set };
+  return { el, set, pending };
 }
 
 function matchCard(match, slot, cabinet = false) {
@@ -275,6 +278,27 @@ function matchCard(match, slot, cabinet = false) {
     h("div.t2", { style: "margin-top:8px" }, cabinet
       ? `Веса признаков задаются в профиле должности «${match.role_title}»; свои поправки вы вносите в «Обучении агента».`
       : `Веса признаков задаются в профиле должности «${match.role_title}» — экран «База должностей», правит любой рекрутер.`));
+}
+
+/** S10: должность из адреса, по которой человек не засчитан (ни навыков, ни названия): без баллов и разбора моделью. */
+function notCountedCard(match) {
+  return card("Из чего сложился балл", h("div.t2", { style: "font-weight:600" }, notCountedText(match.role_title)));
+}
+
+/**
+ * S10 «Ещё подходит: N»: остальные засчитанные должности свёрнуты; строка «должность · балл» раскрывает свой разбор.
+ * Модель просим по раскрытию (env.expand); содержимое строится сразу, чтобы печать раскрыла всё.
+ */
+function othersCard(others, slots, env, cabinet, llmOn) {
+  if (!others.length) return null;
+  const rows = others.map((match) => {
+    const slot = slots.get(match.role_profile_id);
+    const details = h("details.other", h("summary", { onClick: () => {
+      if (!details.open && llmOn && env.expand) env.expand(match, slot);   // щелчок по закрытой строке — она раскрывается
+    } }, otherRowText(match)), matchCard(match, slot, cabinet));
+    return details;
+  });
+  return h("details.card.others", h("summary.t1", othersTitle(others.length)), h("div.stack", { style: "margin-top:10px" }, rows));
 }
 
 /** Строка контакта: значение текстом и «Скопировать»; без буфера значение выделяется и звучит «Нажмите Ctrl+C». */
@@ -389,7 +413,7 @@ function timelineCard(data) {
 }
 
 function decisionsCard(data) {
-  const byProfile = new Map(data.matches.map((m) => [m.role_profile_id, m.role_title]));
+  const byProfile = new Map([...data.matches, data.focus].filter(Boolean).map((m) => [m.role_profile_id, m.role_title]));
   return card("История решений", data.decisions.length
     ? h("div.tl", data.decisions.map((d) => h("div.ev", h("time", { datetime: d.created_at }, dateTimeLabel(d.created_at)),
       h("div", { style: "font-weight:600" }, `${decisionTitle(d.kind)} — ${d.author}`,
@@ -401,11 +425,16 @@ function decisionsCard(data) {
 // ------------------------------------------------------------------ экран
 
 export function view(data, env) {
-  const slots = new Map(data.matches.map((m) => [m.role_profile_id, explainSlot(m, env.explained.get(m.role_profile_id), data.llm_assist_enabled !== false)]));
+  const llmOn = data.llm_assist_enabled !== false;
+  const layout = dossierMatches(data);
+  const slots = new Map();
+  if (layout.top && layout.counted) slots.set(layout.top.role_profile_id, explainSlot(layout.top, env.explained.get(layout.top.role_profile_id), llmOn));
+  for (const m of layout.others) slots.set(m.role_profile_id, explainSlot(m, env.explained.get(m.role_profile_id), llmOn, true));
   const cabinet = isCabinet(env.session.user);
-  const matchCards = data.matches.length
-    ? data.matches.map((m) => matchCard(m, slots.get(m.role_profile_id), cabinet))
-    : [card("Из чего сложился балл", h("div.t2", "Оценок пока нет: по утверждённым профилям человек ещё не оценён."))];
+  const matchCards = !layout.top
+    ? [card("Из чего сложился балл", h("div.t2", "Оценок пока нет: по утверждённым профилям человек ещё не оценён."))]
+    : [layout.counted ? matchCard(layout.top, slots.get(layout.top.role_profile_id), cabinet) : notCountedCard(layout.top),
+      othersCard(layout.others, slots, env, cabinet, llmOn)].filter(Boolean);
   const first = data.observations[0];
   env.handoffs = cabinet ? handoffsCard(env, data.person) : null;
   const header = headerCard(data, env);   // после handoffsCard: кнопка «Передать» обновляет этот блок
@@ -445,9 +474,19 @@ export function render(box, ctx) {
   signal.addEventListener("abort", () => window.removeEventListener("beforeprint", openDetails), { once: true });
 
   const explained = new Map();   // role_profile_id → {text, by}: разбор моделью просим один раз за открытие
-  let generation = 0;
+  const requests = new Map();    // role_profile_id → Promise ответа: повторное раскрытие и новая отрисовка не шлют второй запрос
+  const role = roleParam(ctx.query);   // S10: должность, откуда открыли досье (?role=)
+  let chain = Promise.resolve();       // на сервере модель одна: параллельные запросы получили бы «модель занята»
   const env = {
     api, signal, session: ctx.session, explained, contacts: null, print: () => window.print(),
+    /** S10: раскрыта строка «Ещё подходит» — просим разбор моделью по этой должности. */
+    expand(match, slot) {
+      if (match.model !== "template") return;
+      const cached = explained.get(match.role_profile_id);
+      if (cached) { slot.set(cached.text, cached.by); return; }
+      slot.pending();
+      explain(match, slot);
+    },
     async refresh() {
       try {
         const data = await load();
@@ -463,30 +502,45 @@ export function render(box, ctx) {
   };
   const load = async () => {
     try {
-      return await api.get(`/api/person/${encodeURIComponent(id)}/dossier`, { signal });
+      const options = role ? { signal, query: { role_profile_id: role } } : { signal };
+      return await api.get(`/api/person/${encodeURIComponent(id)}/dossier`, options);
     } catch (error) {
       if (error && error.status === 404) return null;
       throw error;
     }
   };
 
-  /** Разбор моделью по одному профилю за раз: на сервере модель одна, параллельные запросы получили бы «модель занята». */
-  async function explainAll(data, slots) {
-    const mine = ++generation;
-    if (data.llm_assist_enabled === false) return;   // S12: разбор моделью выключен, шаблон уже на месте
-    for (const match of explainTargets(data.matches)) {
-      if (explained.has(match.role_profile_id)) continue;
-      let reply;
-      try {
-        reply = await api.post(`/api/person/${encodeURIComponent(id)}/explain`, { role_profile_id: match.role_profile_id }, { signal });
-      } catch (error) {
-        if (signal.aborted || (error && error.name === "AbortError")) return;
-        reply = { text: match.explanation, by: "template" };   // разбор не пришёл: остаётся шаблон из досье
-      }
-      explained.set(match.role_profile_id, reply);
-      if (mine !== generation) return;
+  /** Ответ модели по одной должности: запрос один, ответ ложится в блок разбора. Сбой — остаётся шаблон из досье. */
+  function explain(match, slot) {
+    const key = match.role_profile_id;
+    if (!requests.has(key)) {
+      const job = chain.then(async () => {
+        if (explained.has(key)) return explained.get(key);
+        let reply;
+        try {
+          reply = await api.post(`/api/person/${encodeURIComponent(id)}/explain`, { role_profile_id: key }, { signal });
+        } catch (error) {
+          if (signal.aborted || (error && error.name === "AbortError")) throw error;
+          reply = { text: match.explanation, by: "template" };   // разбор не пришёл: остаётся шаблон из досье
+        }
+        explained.set(key, reply);
+        return reply;
+      });
+      chain = job.catch(() => {});
+      requests.set(key, job);
+      job.catch(() => requests.delete(key));
+    }
+    requests.get(key).then((reply) => slot.set(reply.text, reply.by), () => {});
+  }
+
+  /** Сразу — только верхняя должность (S10), если она засчитана; остальные просят по раскрытию. */
+  function explainTop(data, slots) {
+    if (data.llm_assist_enabled === false) return;
+    const { top, counted } = dossierMatches(data);
+    if (!top || !counted) return;
+    for (const match of explainTargets([top])) {
       const slot = slots.get(match.role_profile_id);
-      if (slot) slot.set(reply.text, reply.by);
+      if (slot) explain(match, slot);
     }
   }
 
@@ -497,13 +551,13 @@ export function render(box, ctx) {
     }
     const built = view(data, env);
     mount(box, built.nodes);
-    explainAll(data, built.slots);
+    explainTop(data, built.slots);
   }
 
   return mountAsync(box, load, (data) => {
     if (!data) return notFound();
     const built = view(data, env);
-    queueMicrotask(() => explainAll(data, built.slots));   // после отрисовки: досье не ждёт модель
+    queueMicrotask(() => explainTop(data, built.slots));   // после отрисовки: досье не ждёт модель
     return built.nodes;
   }, { signal });
 }
