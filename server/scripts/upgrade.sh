@@ -27,9 +27,29 @@ ROOT="${RUWARE_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null)}" \
   || { echo "upgrade.sh: запускайте из каталога установки (копии репозитория)" >&2; exit 2; }
 cd "$ROOT"
 export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o ConnectTimeout=20 -o BatchMode=yes}"
-[ -n "${RUWARE_UPGRADE_SELF:-}" ] && trap 'rm -f "$RUWARE_UPGRADE_SELF"' EXIT
 
-refuse() { echo "Обновление не начато, ничего не менялось: $1" >&2; exit 1; }
+# Выход: временная копия из тега удаляется. В окне tmux (RUWARE_UPGRADE_RC) — код и причина в файл для внешней
+# команды (клиент tmux выходит с 0 при любом итоге) и ожидание Enter, чтобы итог не пропал с экрана
+REASON=""; REPORT=""; TTY_GONE=""
+on_exit() {
+  local rc=$?
+  trap - EXIT
+  set +e
+  if [ -n "${RUWARE_UPGRADE_RC:-}" ]; then
+    ( umask 077
+      { echo "$rc"; [ -z "$REASON" ] || echo "причина: $REASON"
+        [ -z "$REPORT" ] || [ ! -f "$REPORT" ] || echo "отчёт: $REPORT"; } >"$RUWARE_UPGRADE_RC" ) 2>/dev/null
+    if [ -z "$TTY_GONE" ] && [ -t 0 ]; then
+      read -r -t 3600 -p "upgrade.sh закончил (выход $rc). Enter — закрыть окно " _
+      echo
+    fi
+  fi
+  [ -z "${RUWARE_UPGRADE_SELF:-}" ] || rm -f "$RUWARE_UPGRADE_SELF"
+  exit "$rc"
+}
+trap on_exit EXIT
+
+refuse() { REASON="$1"; echo "Обновление не начато, ничего не менялось: $1" >&2; exit 1; }
 ver_gt() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]; }
 
 # Корень и update.conf — как update.sh: файл есть и другим на запись закрыт (это исполняемые команды)
@@ -97,8 +117,25 @@ CUR="$(git describe --tags --exact-match HEAD 2>/dev/null)" && [[ "$CUR" =~ ^v[0
 ! ver_gt "$CUR" "$LATEST" || refuse "стоит $CUR — новее последней версии на GitHub $LATEST; разберите вручную"
 COMMIT="$(git rev-parse "$LATEST^{commit}")"
 
-# tmux: обрыв SSH не прерывает обновление. Решение — до замка: exec унёс бы fd 8 в tmux, и внутренний запуск
-# упёрся бы в свой же замок
+# tmux: обрыв SSH не прерывает обновление. Решение — до замка, иначе внутренний запуск упёрся бы в замок внешнего.
+# Клиент tmux выходит с 0 при любом итоге: код и причину внутренний запуск пишет в $BACKUP_DIR/.upgrade-rc,
+# внешняя команда печатает их и выходит с этим кодом. Файла нет — окно отключили, а запуск идёт: выход 1
+tmux_result() {
+  local rcf="$1" rc
+  local -a res=()
+  if [ ! -f "$rcf" ]; then
+    echo "upgrade.sh ещё идёт в tmux, итога пока нет — tmux attach -t ruware-upgrade; отчёт — раздел 0.6" >&2
+    exit 1
+  fi
+  mapfile -t res <"$rcf"
+  rm -f "$rcf"
+  rc="${res[0]:-1}"
+  [[ "$rc" =~ ^[0-9]+$ ]] || rc=1
+  echo "upgrade.sh в tmux закончил: выход $rc"
+  [ "${#res[@]}" -lt 2 ] || printf '%s\n' "${res[@]:1}"
+  [ "$rc" = 0 ] || [ "${#res[@]}" -ge 2 ] || echo "причина — в окне tmux выше; отчёт — раздел 0.6"
+  exit "$rc"
+}
 if [ -z "${TMUX:-}" ] && [ -t 0 ]; then
   if command -v tmux >/dev/null; then
     in_tmux="$YES"
@@ -111,8 +148,14 @@ if [ -z "${TMUX:-}" ] && [ -t 0 ]; then
       envs=(RUWARE_UPGRADE_REEXEC=1 RUWARE_ROOT="$ROOT")
       [ -n "${RUWARE_UPGRADE_SELF:-}" ] && envs+=(RUWARE_UPGRADE_SELF="$RUWARE_UPGRADE_SELF")
       [ -n "${RUWARE_ENV:-}" ] && envs+=(RUWARE_ENV="$RUWARE_ENV")
+      rcf="$BACKUP_DIR/.upgrade-rc"
+      ( umask 077; mkdir -p "$BACKUP_DIR" )
+      # идущая сессия (-A подключит к ней) сама допишет свой итог — его файл не трогаем
+      tmux has-session -t =ruware-upgrade 8>&- 2>/dev/null || rm -f "$rcf"
       echo "Запускаю в tmux: сессия ruware-upgrade; после обрыва SSH — tmux attach -t ruware-upgrade"
-      exec tmux new -A -s ruware-upgrade -c "$ROOT" env "${envs[@]}" bash "$SELF_PATH" "${ARGS[@]}"
+      tmux new -A -s ruware-upgrade -c "$ROOT" env "${envs[@]}" RUWARE_UPGRADE_RC="$rcf" \
+        bash "$SELF_PATH" "${ARGS[@]}" || true
+      tmux_result "$rcf"
     fi
   else
     echo "предупреждение: tmux нет (sudo apt install tmux) — при обрыве SSH вывод уйдёт в" \
@@ -128,7 +171,6 @@ flock -n 8 || refuse "upgrade.sh уже запущен — подключите�
 
 # обрыв SSH: терминала больше нет; вывод — в журнал рядом с копией базы, вопросы больше не задаются
 HUP_LOG="$BACKUP_DIR/upgrade.log"
-TTY_GONE=""
 on_hup() {
   TTY_GONE=1
   exec >>"$HUP_LOG" 2>&1 </dev/null
@@ -625,7 +667,7 @@ for s in "${WANTED[@]}"; do
   case "$ST" in need|after) todo=1 ;; esac
 done
 if [ -n "$todo" ] && [ -z "$YES" ]; then
-  ask "Начать? [д/Н]" || { echo "Отменено, ничего не менялось"; exit 1; }
+  ask "Начать? [д/Н]" || { REASON="отменено, ничего не менялось"; echo "Отменено, ничего не менялось"; exit 1; }
 fi
 
 # --- Шаги: статус проверяется заново прямо перед шагом — по факту на этот момент
@@ -792,6 +834,6 @@ for ((i = 0; i < ${#reports[@]} - 10; i++)); do rm -f "${reports[i]}"; done
 echo
 cat "$REPORT"
 echo "отчёт: $REPORT"
-[ -z "$FAILED" ] || exit 1
-[ "${#MANUAL[@]}" = 0 ] || exit 3
+[ -z "$FAILED" ] || { REASON="update.sh не прошёл, работает прежняя версия — вывод в отчёте"; exit 1; }
+[ "${#MANUAL[@]}" = 0 ] || { REASON="установлено, есть «осталось руками» — строки в отчёте"; exit 3; }
 exit 0

@@ -99,13 +99,18 @@ case " $* " in
   *"/api/version "*) [ -n "${{API_VERSION:-}}" ] || exit 7; echo '{{"version":"'"$API_VERSION"'"}}' ;;
   *) exit 7 ;;
 esac""",
-    "tmux": """[ "${1:-}" = new ] || exit 0
-shift
+    # tmux: как настоящий — клиент выходит с 0 при любом итоге команды в окне; сессии нет, если не TMUX_SESSION
+    "tmux": """case "${1:-}" in
+  new) shift ;;
+  has-session) [ -n "${TMUX_SESSION:-}" ]; exit ;;
+  *) exit 0 ;;
+esac
 while [ $# -gt 0 ]; do
   case "$1" in -A|-d) shift ;; -s) shift 2 ;; -c) cd "$2"; shift 2 ;; *) break ;; esac
 done
 export TMUX=fake
-exec "$@"
+"$@"
+exit 0
 """,
     # docker: info — только с DOCKER_OK; inspect — состояние DOCKER_STATE; run/start «запускают» службу
     "docker": """case "${1:-}" in
@@ -443,7 +448,7 @@ def test_s10_tty_asks_about_tmux(up):
 
 def test_s10_tmux_runs_inner_without_lock_conflict(up):
     """Подменённый tmux исполняет команду: внутренний запуск идёт до плана, своего замка не встречает."""
-    code, out = _pty(up, [], [("Запустить в tmux", ""), ("Начать?", "н")])
+    code, out = _pty(up, [], [("Запустить в tmux", ""), ("Начать?", "н"), ("Enter — закрыть окно", "")])
     assert code == 1, out
     assert "tmux new -A -s ruware-upgrade" in _calls(up)
     assert "уже запущен" not in out
@@ -452,12 +457,44 @@ def test_s10_tmux_runs_inner_without_lock_conflict(up):
 
 
 def test_s10_yes_tmux_without_question(up):
-    code, out = _pty(up, ["--yes"], [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", ""), ("LLM_MODEL [", "")])
+    code, out = _pty(up, ["--yes"], [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", ""), ("LLM_MODEL [", ""),
+                                     ("Enter — закрыть окно", "")])
     assert code == 3, out
     assert "Запустить в tmux" not in out
-    tm = [line for line in _calls(up).splitlines() if line.startswith("tmux ")]
+    tm = [line for line in _calls(up).splitlines() if line.startswith("tmux new")]
     assert len(tm) == 1 and tm[0].startswith("tmux new -A -s ruware-upgrade") and tm[0].endswith(" --yes")
     assert "уже запущен" not in out and "отчёт:" in out
+
+
+CLOSE = "Enter — закрыть окно"
+
+
+def test_s10_tmux_exit_code_reaches_outer_command(up):
+    """M1: tmux-клиент выходит с 0 при любом итоге — код внутреннего прогона доходит до внешней команды
+    через $BACKUP_DIR/.upgrade-rc; окно ждёт Enter; внешняя команда печатает итог и путь к отчёту."""
+    code, out = _pty(up, ["--yes"], [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", ""), ("LLM_MODEL [", ""),
+                                     (CLOSE, "")], UPDATE_RC="1")
+    assert code == 1, out
+    assert "upgrade.sh закончил (выход 1). Enter — закрыть окно" in out
+    report = sorted(up.backup.glob("upgrade-*.txt"))
+    assert len(report) == 1
+    tail = out.split(CLOSE, 1)[1]
+    assert "upgrade.sh в tmux закончил: выход 1" in tail and f"отчёт: {report[0]}" in tail, tail
+    assert not (up.backup / ".upgrade-rc").exists()
+    assert not list(up.root.parent.glob("ruware-upgrade.*")), "временная копия из тега удаляется"
+
+
+def test_s10_refusal_inside_tmux_visible(up):
+    """M1: отказ внутри tmux (замок занят) — внешняя команда выходит с 1 и печатает причину."""
+    up.backup.mkdir()
+    with open(up.backup / ".upgrade.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        code, out = _pty(up, [], [("Запустить в tmux", ""), (CLOSE, "")])
+    assert code == 1, out
+    assert "upgrade.sh закончил (выход 1)" in out
+    tail = out.split(CLOSE, 1)[1]
+    assert "upgrade.sh в tmux закончил: выход 1" in tail and "upgrade.sh уже запущен" in tail, tail
+    _unchanged(up)
 
 
 def test_s10_no_tmux_warns_and_continues(up, tmp_path):
@@ -1194,7 +1231,7 @@ def test_s3_real_update_from_v130_all_steps_then_rerun_nothing(up_real):
     up = up_real
     _sample(up)
     code, out = _pty(up, ["--yes"], [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", "ollama"), ("LLM_MODEL [", ""),
-                                     ("EMBED_BASE_URL [", ""), ("EMBED_MODEL [", "")],
+                                     ("EMBED_BASE_URL [", ""), ("EMBED_MODEL [", ""), (CLOSE, "")],
                      DOCKER_OK="1", JOB_DONE_RC="6")
     assert code == 0, out
     assert up.head() == "v1.4.1"
