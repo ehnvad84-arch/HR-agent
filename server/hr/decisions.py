@@ -49,8 +49,9 @@ def _open_vacancy(conn: psycopg.Connection, person_id: int) -> int | None:
 
 
 def take(conn: psycopg.Connection, person_id: int, user_id: int, now: datetime,
-         vacancy_id: int | None = None) -> int:
-    """S11: кандидат; в воронку открытой вакансии или в резерв без вакансии. Одной транзакцией."""
+         vacancy_id: int | None = None, origin: str | None = None) -> int:
+    """S11: кандидат; в воронку открытой вакансии или в резерв без вакансии. Одной транзакцией.
+    origin — откуда пара в воронке (hh-integration: hh_bookmark — закладка «В портал»)."""
     p = _person(conn, person_id)
     if p["candidate_id"]:
         raise Conflict("человек уже в работе")
@@ -77,7 +78,7 @@ def take(conn: psycopg.Connection, person_id: int, user_id: int, now: datetime,
                  VALUES (%s, NULL, %s, %s, %s, %s)""",
         (cid, status, user_id, now, "в работу" + ("" if vacancy_id else ": открытой вакансии нет, в резерве")))
     if vacancy_id:   # funnel-report S10: в воронку — на первый этап набора вакансии («Отобранные резюме»)
-        stages.enter(conn, cid, vacancy_id, user_id, now)
+        stages.enter(conn, cid, vacancy_id, user_id, now, origin=origin)
     run(conn, "UPDATE person SET candidate_id = %s WHERE id = %s", (cid, person_id))
     run(conn, """UPDATE alert SET state = 'taken', decided_by = %s, decided_at = %s
                  WHERE person_id = %s AND state = 'new'""", (user_id, now, person_id))
