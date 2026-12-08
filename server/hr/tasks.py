@@ -84,8 +84,12 @@ TASKS: dict[str, Task] = {
     "reembed_night": Task(search.reembed_night, ("embed",)),
     # своя блокировка (job:<имя>), не source:hh: сбор 18:00 опрос откликов не держит; частоту держит ops.rate_gate
     "collect_hh_responses": Task(hh_responses.collect_hh_responses, due=hh_responses.due),
-    # hh-integration S10: один раз после выпуска v1.4.0 — правило «не засчитано» для всей базы
-    "rescore_all": Task(lambda cf, clock=None, **_: pipeline.rescore_all(cf, (clock or SYSTEM).now())),
+    # hh-integration S10: один раз после выпуска v1.4.0 — правило «не засчитано» для всей базы. Блокировки всех
+    # задач, которые пишут match и сигналы (сборы, отклики hh, импорт, оценка, сигналы): долгие пачки по 200 человек
+    # не идут с ними одновременно — занято с любой стороны, вторая получает «уже идёт» (ревью m3).
+    "rescore_all": Task(lambda cf, clock=None, **_: pipeline.rescore_all(cf, (clock or SYSTEM).now()),
+                        ("source:hh", "source:trudvsem", "job:collect_hh_responses", "job:import_files",
+                         "job:score", "job:alerts")),
 }
 
 

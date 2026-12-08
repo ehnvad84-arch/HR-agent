@@ -125,3 +125,19 @@ def test_s10_rescore_all_scores_current_versions_only(conn, conn_factory, clock)
     ids = {r["role_profile_id"] for r in db.rows(conn, "SELECT role_profile_id FROM match WHERE person_id = %s",
                                                 (pid,))}
     assert {v1["id"], v2["id"]} <= ids
+
+
+@pytest.mark.parametrize("busy", ["source:hh", "source:trudvsem", "job:collect_hh_responses", "job:score",
+                                  "job:alerts", "job:import_files"])
+def test_s10_rescore_all_shares_locks_with_collection_and_scoring(conn, conn_factory, clock, busy):
+    """Ревью m3: rescore_all не идёт одновременно со сборами, откликами hh, импортом и оценкой — те пишут ту же
+    match (взаимоблокировка долгих пачек). Занято — «уже идёт», ничего не пересчитано; и наоборот: пока идёт
+    rescore_all, эти задачи получают «уже идёт» (общие advisory-блокировки jobs.run)."""
+    from hr import jobs, tasks
+    profile(conn)
+    with jobs.try_lock(busy) as got:
+        assert got
+        res = tasks.run("rescore_all", conn_factory, clock=clock)
+    assert not res.ok and res.error == "уже идёт"
+    assert db.val(conn, "SELECT count(*) FROM agent_change WHERE kind = 'rescore'") == 0
+    assert tasks.run("rescore_all", conn_factory, clock=clock).ok
