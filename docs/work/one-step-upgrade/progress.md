@@ -7,12 +7,13 @@
 <!-- Перезаписывается в конце каждой сессии и итерации. Здесь всё, что нужно следующей сессии с чистым контекстом. -->
 
 - Этап: 2 — разработка (Гейт 1 пройден 2026-12-08: выбор человека «один скрипт», работа автономно до выпуска v1.4.1; plan-reviewer — approve, 16 замечаний внесены)
-- Последнее сделанное: T4 — шаг `tei` в `upgrade.sh` (`do_tei`, `tei_trivy`, `tei_port_ok`, `tei_wait`; константы
-  `TEI_IMAGE`/`TEI_TAG`/`TEI_DIGEST`/`BGE_REVISION`/`TEI_NAME` сразу после чтения `update.conf`); итог trivy — в
-  `TEI_TRIVY` (для `job-record` в T6); флаг `ENV_CHANGED` (T3) — для T5
-- Следующий шаг: T5 — шаг `update` и шаги после: заменить в `do_step` заглушки `update`, `timer_*`, `timers_conf`,
-  `rescore_all`. Для T6: digest отвечающей службы из `docker inspect` T4 не берёт (критерий «служба отвечает — ни
-  одного вызова docker»); в `job-record` — константа `TEI_DIGEST` и `TEI_TRIVY`
+- Последнее сделанное: T5 — шаги `update` (`do_update`, `portal_up`), `timer_*` (`do_timer`), `timers_conf`
+  (`do_timers_conf`, `conf_add_timers`), `rescore_all` (`do_rescore_all`) в `upgrade.sh`; `FAILED` — update.sh не
+  прошёл (цикл шагов прерывается, выход 1 после отчёта); вывод update.sh — `UPDATE_OUT` → раздел «вывод update.sh»
+  в отчёте; таблицы юнитов — `TIMER_SERVICE_DESC`/`TIMER_DESC`/`TIMER_SPEC`, образец — `TIMER_SAMPLE`
+- Следующий шаг: T6 — проверки и отчёт: `hr.cli version`, `hh-selftest`, проба векторов, `GET /models`,
+  `list-timers`, постоянные строки «руками», `job-record upgrade --stats` (digest — константа `TEI_DIGEST`, итог
+  trivy — `TEI_TRIVY`); `TIMERS` в памяти обновляется после дозаписи (`do_timers_conf`) — для проверки таймеров
 - Устройство `upgrade.sh` для следующих задач: действия шагов — `do_step` (`case` по имени шага); строка `STEPS` — `шаг|с версии|раздел|что`; проверка «уже сделано» —
   `status_<шаг>` (таймеры — `status_timer <job>`, юниты в `TIMER_UNIT`), ставит `ST` = done/need/manual/after и
   `ST_NOTE`; статус проверяется заново прямо перед шагом; отчёт — массивы `DONE`/`ALREADY`/`CHECKED`/`MANUAL`
@@ -97,3 +98,25 @@
   проверка «уже сделано» была с T2). Доказательство: `pytest tests/test_upgrade.py tests/test_update.py` — 84 passed;
   полный `pytest` — 1056 passed in 220.00s; JS — pass 539, fail 0; `ruff check .` — All checks passed!; `bash -n
   scripts/upgrade.sh` — ок
+- 2026-12-08 · T5 · `server/scripts/upgrade.sh`: шаг `update` — `bash server/scripts/update.sh $LATEST` с выводом на
+  экран и в `$BACKUP_DIR/.update-out.*` (tee с игнорируемым HUP), выход ≠ 0 — «руками 3: update.sh не прошёл (выход
+  N): <последняя строка>», дальше шаги не идут, отчёт с разделом «вывод update.sh», выход 1; «уже установлена» и
+  дописан `.env` — `STOP_CMD`, `START_CMD`, ожидание `CHECK_URL` версией `LATEST` до `START_WAIT_S`; таймеры —
+  `systemctl --user show -p FragmentPath --value ruware-hh-daily.service`, копия с новой `Description` и `hr.cli run
+  <задача>` вместо `collect_hh_daily`, `.timer` из `TIMER_SPEC`, `daemon-reload`, `enable --now`; юнит есть
+  (FragmentPath или файл в `~/.config/systemd/user`) — только `enable --now`; образца нет — «руками 7.4»; `TIMERS` —
+  только включённые, одна строка `TIMERS=` (`"…"`, `'…'`, слово), `bash -n` нового файла, копия
+  `$BACKUP_DIR/update.conf.bak` 600, подмена через временный файл в `server/` и `mv`, 600; `rescore_all` — по `job-done`
+  (0 — уже сделано, 6 — `hr.cli run rescore_all` с игнорируемым HUP, 1 — «руками 9.4»), «уже идёт» — «руками 9.4 …
+  повторите upgrade.sh». 13 тестов `test_s6_*`/`test_s7_*`; в фикстуре — заглушка update.sh («уже установлена» по
+  `git describe`, `UPDATE_SWITCH` переключает код и venv, `UPDATE_RC` — причина в stderr), подменённый `systemctl`
+  (`show`, `enable` → `$CALLS.enabled`), `curl` `/api/version` (`API_VERSION`), `hr.cli run` (`RUN_BUSY`) · коммит
+  «T5: …» · отклонения/допущения: `status_update` — «нужно» и при отметке `.releases/updating` (прерванный update.sh,
+  `update.sh:146-157`) и при дописанном `.env` у стоящей версии (иначе перезапуск не случился бы); перезапуск не
+  прошёл — «руками 3», шаги после идут дальше; `TIMERS` при выключенном таймере не меняется и отдельной строки
+  «руками» не даёт (её уже дал шаг таймера); юниты пишутся 644 (как обычно у systemd); rescore_all и tee игнорируют
+  HUP — обрыв SSH не прерывает переоценку, у update.sh обработка обрыва своя (не меняли). Красное: `pytest
+  tests/test_upgrade.py` — 10 failed, 62 passed (4 новых зелёные сразу: `job-done` 0/1, нет строки `TIMERS=`, без
+  правки `.env` нет перезапуска — проверки статуса были с T2). Доказательство: `pytest tests/test_upgrade.py
+  tests/test_update.py` — 98 passed; полный `pytest` — 1070 passed in 247.94s; JS — pass 539, fail 0; `ruff check .`
+  — All checks passed!; `bash -n scripts/upgrade.sh` — ок

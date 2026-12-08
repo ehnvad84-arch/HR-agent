@@ -1,4 +1,4 @@
-"""one-step-upgrade S1, S2, S4, S5, S9, S10: scripts/upgrade.sh на временном репозитории с тегами v1.0.0…v1.4.1.
+"""one-step-upgrade S1, S2, S4–S7, S9, S10: scripts/upgrade.sh на временном репозитории с тегами v1.0.0…v1.4.1.
 
 Система не меняется: docker, systemctl, curl (кроме file://), trivy, tmux, ss и sudo — подменённые первыми в PATH,
 HOME — временный; hr.cli — подменённый python; update.sh в тегах — заглушка с заданным выходом. Каждый вызов
@@ -36,20 +36,32 @@ ENV_OLD = "DATABASE_URL='postgresql://ruware:метка-секрет@127.0.0.1:5
 ENV_FULL = ENV_OLD + "LLM_BASE_URL=\nLLM_API_KEY=\nLLM_MODEL=\nEMBED_BASE_URL=\nEMBED_MODEL='BAAI/bge-m3'\n"
 UPDATE_STUB = """#!/usr/bin/env bash
 echo "update.sh $*" >> "$CALLS"
-exit "${UPDATE_RC:-0}"
+if [ "${UPDATE_RC:-0}" != 0 ]; then
+  echo "Обновление не начато, портал работает: причина-теста" >&2; exit "$UPDATE_RC"
+fi
+if [ "$(git describe --tags --exact-match HEAD 2>/dev/null)" = "$1" ]; then echo "версия $1 уже установлена"; exit 0; fi
+if [ -n "${UPDATE_SWITCH:-}" ]; then git checkout -q --detach "$1" && ln -sfn ".venvs/$1" server/.venv; fi
+echo "Обновление прошло: $1"
 """
 FAKE_PY = """#!/usr/bin/env bash
 shift 2
 echo "hr.cli $*" >> "$CALLS"
 case "$1" in
   job-done) exit "${JOB_DONE_RC:-6}" ;;
+  run) [ -z "${RUN_BUSY:-}" ] || { echo "$2: ошибка — уже идёт"; exit 1; }
+       echo "$2: готово"; echo "  просмотрено 5, новых 0, изменилось 2" ;;
 esac
 """
 # подмены системных команд: журнал вызова и ответ по переменным окружения теста
 FAKES = {
+    # systemctl: включённые — ENABLED и включённые подменой (файл $CALLS.enabled); юниты — в $HOME/.config/systemd/user
     "systemctl": """unit="${@: -1}"
+units="$HOME/.config/systemd/user"
 case " $* " in
-  *" is-enabled "*) [[ " ${ENABLED:-} " == *" $unit "* ]] && { echo enabled; exit 0; }; echo disabled; exit 1 ;;
+  *" is-enabled "*) { [[ " ${ENABLED:-} " == *" $unit "* ]] || grep -qxF "$unit" "$CALLS.enabled" 2>/dev/null; } \\
+                      && { echo enabled; exit 0; }; echo disabled; exit 1 ;;
+  *" show "*) [ ! -e "$units/$unit" ] || echo "$units/$unit" ;;
+  *" enable "*) echo "$unit" >> "$CALLS.enabled" ;;
 esac""",
     # служба векторов отвечает: TEI_UP или контейнер «запущен» подменой docker (файл $CALLS.tei), если не TEI_SILENT
     "curl": """for a in "$@"; do case "$a" in file://*) exec {real} "$@" ;; esac; done
@@ -59,6 +71,7 @@ case " $* " in
   *"/embeddings "*) [ -n "$up" ] || exit 7
                     echo '{{"object":"list","data":[{{"object":"embedding","embedding":[0.1],"index":0}}]}}' ;;
   *"/health "*) [ -n "$up" ] || exit 7 ;;
+  *"/api/version "*) [ -n "${{API_VERSION:-}}" ] || exit 7; echo '{{"version":"'"$API_VERSION"'"}}' ;;
   *) exit 7 ;;
 esac""",
     "tmux": """[ "${1:-}" = new ] || exit 0
@@ -753,3 +766,210 @@ def test_s4_port_busy_by_other(up):
     assert code == 3, out
     assert not [line for line in _docker(up) if line.startswith(("docker pull", "docker run"))]
     assert "руками 7.1: порт 8081 занят" in _report(up)
+
+
+# --- S6, S7: update.sh цели и шаги после — таймеры по образцу ruware-hh-daily.service, TIMERS, rescore_all
+SAMPLE_SERVICE = """[Unit]
+Description=Рувер: сбор hh на остаток дневного лимита
+After=ruware-pg.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/ruware/HR-agent/server
+ExecStart=/bin/bash -c 'set -a; . ./.env; set +a; exec .venv/bin/python -m hr.cli run collect_hh_daily'
+"""
+BOTH_TIMERS = "ruware-reembed-night.timer ruware-hh-responses.timer"
+
+
+def _units(up):
+    return up.root.parent / "home/.config/systemd/user"
+
+
+def _sample(up):
+    _write(_units(up) / "ruware-hh-daily.service", SAMPLE_SERVICE)
+
+
+def _from_v110(up):
+    _git(up.root, "checkout", "-q", "--detach", "v1.1.0")
+    _write(up.root / "server/.venvs/v1.1.0/bin/python", FAKE_PY, 0o755)
+    (up.root / "server/.venv").unlink()
+    (up.root / "server/.venv").symlink_to(".venvs/v1.1.0")
+
+
+def _timers_full(up):
+    conf = up.conf.read_text(encoding="utf-8").replace(
+        'TIMERS="ruware-hh-daily.timer"', f'TIMERS="ruware-hh-daily.timer {BOTH_TIMERS}"')
+    up.conf.write_text(conf, encoding="utf-8")
+
+
+def _unit_keys(text, section="Timer"):
+    """Ключи раздела [section] юнита: OnCalendar, Persistent, AccuracySec."""
+    keys, on = {}, False
+    for line in text.splitlines():
+        if line.startswith("["):
+            on = line == f"[{section}]"
+        elif on and "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            if k in ("OnCalendar", "Persistent", "AccuracySec"):
+                keys[k] = v
+    return keys
+
+
+def test_s6_update_fails_stops_without_timers_and_rescore(up):
+    _sample(up)
+    code, out = up("--yes", UPDATE_RC="1")
+    assert code == 1, out
+    report = _report(up)
+    assert "update.sh не прошёл" in report and "причина-теста" in report
+    calls = _calls(up)
+    assert "update.sh v1.4.1" in calls
+    assert " enable " not in calls and "daemon-reload" not in calls and "hr.cli run " not in calls
+    assert not (_units(up) / "ruware-reembed-night.timer").exists()
+    assert "ruware-reembed-night" not in up.conf.read_text(encoding="utf-8")
+    assert not (up.backup / "update.conf.bak").exists()
+
+
+def test_s7_from_v110_timers_by_sample_and_timers_line(up):
+    _from_v110(up)
+    _sample(up)
+    conf_before = up.conf.read_text(encoding="utf-8")
+    code, out = up("--yes", UPDATE_SWITCH="1")
+    assert up.head() == "v1.4.1", out
+    calls = _calls(up)
+    assert "update.sh v1.4.1" in calls
+    sample_exec = [ln for ln in SAMPLE_SERVICE.splitlines() if ln.startswith("ExecStart=")][0]
+    for unit, job in (("ruware-reembed-night", "reembed_night"), ("ruware-hh-responses", "collect_hh_responses")):
+        service = (_units(up) / f"{unit}.service").read_text(encoding="utf-8")
+        assert sample_exec.replace("run collect_hh_daily", f"run {job}") in service.splitlines(), service
+        assert "Description=Рувер: сбор hh на остаток" not in service
+        assert "WorkingDirectory=/srv/ruware/HR-agent/server" in service and "Type=oneshot" in service
+        assert "[Install]" in (_units(up) / f"{unit}.timer").read_text(encoding="utf-8")
+        assert f"systemctl --user enable --now {unit}.timer" in calls
+    assert "systemctl --user daemon-reload" in calls
+    conf = up.conf.read_text(encoding="utf-8")
+    assert f'TIMERS="ruware-hh-daily.timer {BOTH_TIMERS}"' in conf
+    assert conf.replace(f" {BOTH_TIMERS}", "") == conf_before, "прочие строки update.conf — как были"
+    assert up.conf.stat().st_mode & 0o777 == 0o600
+    bak = up.backup / "update.conf.bak"
+    assert bak.read_text(encoding="utf-8") == conf_before and bak.stat().st_mode & 0o777 == 0o600
+    assert sorted(p.name for p in (up.root / "server").iterdir() if "update.conf" in p.name) == ["update.conf"]
+    assert calls.count("hr.cli run rescore_all") == 1
+    assert "hr.cli job-done rescore_all --after-crossing v1.4.0" in calls
+    report = _report(up)
+    done = report.split("уже сделано:")[0]
+    assert "ruware-reembed-night.timer" in done and "ruware-hh-responses.timer" in done and "rescore_all" in done
+    assert "руками 7.4" not in report and "руками 9.3" not in report and "руками 9.4" not in report
+
+
+def test_s7_timer_lock_matches_install_autostart(up):
+    """Замок: OnCalendar, Persistent, AccuracySec таймеров — как в install_autostart.sh."""
+    _sample(up)
+    up("--yes", UPDATE_SWITCH="1")
+    autostart = (SCRIPTS / "install_autostart.sh").read_text(encoding="utf-8")
+    for unit in ("ruware-reembed-night", "ruware-hh-responses"):
+        m = re.search(rf'cat > "\$UNITS/{unit}\.timer" <<EOF\n(.*?)\nEOF', autostart, re.S)
+        assert m, unit
+        want = _unit_keys(m.group(1))
+        assert want.get("OnCalendar"), unit
+        assert _unit_keys((_units(up) / f"{unit}.timer").read_text(encoding="utf-8")) == want, unit
+
+
+def test_s7_enabled_timer_untouched(up):
+    _sample(up)
+    code, out = up("--yes", UPDATE_SWITCH="1", ENABLED="ruware-reembed-night.timer")
+    calls = _calls(up)
+    assert not (_units(up) / "ruware-reembed-night.service").exists(), out
+    assert "enable --now ruware-reembed-night.timer" not in calls
+    assert "enable --now ruware-hh-responses.timer" in calls
+    assert f'TIMERS="ruware-hh-daily.timer {BOTH_TIMERS}"' in up.conf.read_text(encoding="utf-8")
+
+
+def test_s7_unit_exists_disabled_enable_without_rewrite(up):
+    _sample(up)
+    own_service = _write(_units(up) / "ruware-reembed-night.service", "# свой юнит админа\n")
+    own_timer = _write(_units(up) / "ruware-reembed-night.timer", "# свой таймер админа\n")
+    up("--yes", UPDATE_SWITCH="1")
+    assert "systemctl --user enable --now ruware-reembed-night.timer" in _calls(up)
+    assert own_service.read_text(encoding="utf-8") == "# свой юнит админа\n"
+    assert own_timer.read_text(encoding="utf-8") == "# свой таймер админа\n"
+
+
+def test_s7_no_sample_manual_timers_unchanged(up):
+    conf_before = up.conf.read_text(encoding="utf-8")
+    code, out = up("--yes", UPDATE_SWITCH="1")
+    assert code == 3, out
+    report = _report(up)
+    assert "руками 7.4: таймер ночного пересчёта" in report and "ruware-hh-daily.service" in report
+    assert "руками 7.4: таймер опроса откликов" in report
+    calls = _calls(up)
+    assert " enable " not in calls and "daemon-reload" not in calls
+    assert not _units(up).exists() or not list(_units(up).glob("ruware-reembed-night.*"))
+    assert up.conf.read_text(encoding="utf-8") == conf_before
+    assert not (up.backup / "update.conf.bak").exists()
+
+
+def test_s7_no_timers_line_manual(up):
+    _sample(up)
+    conf = up.conf.read_text(encoding="utf-8").replace('TIMERS="ruware-hh-daily.timer"\n', "")
+    up.conf.write_text(conf, encoding="utf-8")
+    code, out = up("--yes", UPDATE_SWITCH="1")
+    assert code == 3, out
+    assert "руками 7.4/9.3: таймеры в TIMERS update.conf" in _report(up)
+    assert up.conf.read_text(encoding="utf-8") == conf
+    assert not (up.backup / "update.conf.bak").exists()
+
+
+@pytest.mark.parametrize("rc", ["0", "6", "1"])
+def test_s7_rescore_all_by_job_done(up, rc):
+    _at_latest(up)
+    _timers_full(up)
+    code, out = up("--yes", TEI_UP="1", ENABLED=BOTH_TIMERS, JOB_DONE_RC=rc)
+    calls = _calls(up)
+    assert "hr.cli job-done rescore_all --after-crossing v1.4.0" in calls, out
+    assert calls.count("hr.cli run rescore_all") == (1 if rc == "6" else 0)
+    report = _report(up)
+    if rc == "0":
+        assert "переоценка базы" in report.split("уже сделано:")[1].split("проверено:")[0]
+    if rc == "6":
+        assert "rescore_all" in report.split("уже сделано:")[0] and "изменилось 2" in report
+    if rc == "1":
+        assert "руками 9.4: переоценка базы" in report
+
+
+def test_s7_rescore_all_busy_manual_repeat(up):
+    _at_latest(up)
+    _timers_full(up)
+    code, out = up("--yes", TEI_UP="1", ENABLED=BOTH_TIMERS, JOB_DONE_RC="6", RUN_BUSY="1")
+    assert code == 3, out
+    assert _calls(up).count("hr.cli run rescore_all") == 1
+    line = [ln for ln in _report(up).splitlines() if "руками 9.4" in ln]
+    assert line and "уже идёт" in line[0] and "повтор" in line[0]
+
+
+def test_s6_env_changed_at_latest_restarts_portal(up):
+    _at_latest(up)
+    _timers_full(up)
+    _conf_add(up, "START_WAIT_S=2\n")
+    code, out = _env_pty(up, [("LLM_MODEL [", "")], ENV_ALL_BUT["LLM_MODEL"], TEI_UP="1", ENABLED=BOTH_TIMERS,
+                         JOB_DONE_RC="0", API_VERSION="v1.4.1")
+    calls = _calls(up).splitlines()
+    assert "update.sh v1.4.1" in calls, out
+    assert calls.index("stop") > calls.index("update.sh v1.4.1") and calls.index("start") > calls.index("stop")
+    assert "портал перезапущен" in _report(up)
+
+
+def test_s6_latest_env_unchanged_no_restart(up):
+    _at_latest(up)
+    _timers_full(up)
+    code, out = up("--yes", TEI_UP="1", ENABLED=BOTH_TIMERS, JOB_DONE_RC="0")
+    calls = _calls(up).splitlines()
+    assert "update.sh v1.4.1" not in calls and "stop" not in calls and "start" not in calls, out
+
+
+def test_s6_interrupted_update_marker_runs_update(up):
+    """Код уже на цели, но прерванный update.sh оставил отметку — update.sh доводит (update.sh:146-157)."""
+    _at_latest(up)
+    _timers_full(up)
+    _write(up.root / ".releases/updating", "v1.3.0 v1.4.1\n")
+    code, out = up("--yes", TEI_UP="1", ENABLED=BOTH_TIMERS, JOB_DONE_RC="0")
+    assert "update.sh v1.4.1" in _calls(up), out

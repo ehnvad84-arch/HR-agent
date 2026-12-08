@@ -178,6 +178,18 @@ STEPS=(
   "rescore_all|v1.4.0|9.4|переоценка базы, один раз"
 )
 declare -A TIMER_UNIT=([reembed_night]=ruware-reembed-night [collect_hh_responses]=ruware-hh-responses)
+# Юниты таймеров (S7): описания и [Timer] — как install_autostart.sh (замок-тест), строки [Timer] через «|»
+declare -A TIMER_SERVICE_DESC=(
+  [reembed_night]="Рувер: ночной пересчёт векторов базы по частям, до 06:30 (S10)"
+  [collect_hh_responses]="Рувер: отклики и приглашения hh по связанным вакансиям — в воронку")
+declare -A TIMER_DESC=(
+  [reembed_night]="Рувер: пересчёт векторов каждую ночь в 02:30 по Москве"
+  [collect_hh_responses]="Рувер: отклики hh — такт раз в 15 минут (вне часов и дней опроса задача выходит без запросов)")
+declare -A TIMER_SPEC=(
+  [reembed_night]="OnCalendar=*-*-* 02:30:00 Europe/Moscow|Persistent=false"
+  [collect_hh_responses]="OnCalendar=*:0/15|AccuracySec=1s|Persistent=false")
+TIMER_SAMPLE=ruware-hh-daily.service
+UNITS_DIR="$HOME/.config/systemd/user"
 
 wanted_steps() {  # шаги, нужные для LATEST, по порядку
   local s name from
@@ -214,7 +226,13 @@ status_env() {
   if [ -z "$miss" ]; then ST=done; else ST=need; ST_NOTE="нет: $(paste -sd ' ' <<<"$miss")"; fi
 }
 status_update() {
-  if [ "$(head_ver)" = "$LATEST" ] && [ "$(readlink server/.venv)" = ".venvs/$LATEST" ]; then ST=done; else ST=need; fi
+  # отметка .releases/updating — прерванный update.sh: его доводит повторный вызов (update.sh:146-157)
+  if [ "$(head_ver)" = "$LATEST" ] && [ "$(readlink server/.venv)" = ".venvs/$LATEST" ] \
+      && [ ! -e "$ROOT/.releases/updating" ]; then
+    if [ -n "$ENV_CHANGED" ]; then ST=need; ST_NOTE="перезапуск портала: дописаны строки .env"; else ST=done; fi
+  else
+    ST=need
+  fi
 }
 status_timer() {
   if systemctl --user is-enabled -q "${TIMER_UNIT[$1]}.timer" 8>&- >/dev/null 2>&1; then ST=done; else ST=need; fi
@@ -417,11 +435,159 @@ do_env() {
   [ "${#wrote[@]}" = 0 ] || DONE+=("строки server/.env: дописаны ${wrote[*]}")
 }
 
-# Действия шагов. Пока шаг не умеет сам — «осталось руками» с разделом инструкции
+# --- Шаг update (S6): update.sh текущего кода (сам повторяется из тега цели). Вывод — на экран и в отчёт;
+# tee обрыв SSH переживает, update.sh обрабатывает его сам (update.sh:74-76). Выход ≠ 0 — стоп (FAILED)
+FAILED=""
+UPDATE_OUT=""
+portal_up() {  # портал отвечает версией $1 за START_WAIT_S (как update.sh)
+  local i body url="${CHECK_URL:-http://127.0.0.1:8000/api/version}" wait="${START_WAIT_S:-60}"
+  [[ "$wait" =~ ^[0-9]+$ ]] || wait=60
+  for ((i = 0; i <= wait; i += 2)); do
+    body="$(curl -sf -m 5 "$url" 8>&- 2>/dev/null || true)"
+    [[ "$body" =~ \"version\":\ *\"([^\"]*)\" ]] && [ "${BASH_REMATCH[1]}" = "$1" ] && return 0
+    [ "$i" -lt "$wait" ] && sleep 2
+  done
+  return 1
+}
+do_update() {
+  local rc last
+  UPDATE_OUT="$(mktemp "$BACKUP_DIR/.update-out.XXXXXX")"
+  echo "== update.sh $LATEST"
+  set +e
+  bash server/scripts/update.sh "$LATEST" 2>&1 8>&- | ( trap '' HUP; exec tee "$UPDATE_OUT" ) 8>&-
+  rc="${PIPESTATUS[0]}"
+  set -e
+  if [ "$rc" != 0 ]; then
+    last="$(grep -v '^[[:space:]]*$' "$UPDATE_OUT" | tail -n 1 || true)"
+    left 3 "update.sh не прошёл (выход $rc): ${last:-причина — в выводе update.sh ниже}; дальнейшие шаги не выполнялись —" \
+      "разберите по выводу и запустите upgrade.sh снова"
+    FAILED=1
+    return
+  fi
+  if ! grep -q 'уже установлена' "$UPDATE_OUT"; then
+    DONE+=("код и база: $CUR → $LATEST (update.sh)"); return
+  fi
+  # версия уже стояла: портал перечитывает .env только при запуске
+  if [ -z "$ENV_CHANGED" ]; then ALREADY+=("код и база: $LATEST уже установлена"); return; fi
+  echo "Перезапускаю портал: дописаны строки .env"
+  if eval "$STOP_CMD" 8>&- && eval "$START_CMD" 8>&- && portal_up "$LATEST"; then
+    DONE+=("портал перезапущен: дописаны строки .env ($LATEST уже стояла)")
+  else
+    left 3 "портал перезапущен после правки .env, но не ответил версией $LATEST — проверьте службы (STOP_CMD/START_CMD)"
+  fi
+}
+
+# --- Таймеры (S7): юниты по образцу действующего ruware-hh-daily.service; включённые не трогаются, есть, но
+# выключен — только enable --now. install_autostart.sh не вызывается: он для сервера разработки
+do_timer() {  # $1 задача, $2 раздел, $3 что
+  local job="$1" sect="$2" unit="${TIMER_UNIT[$1]}" sample="" line got="" tsvc ttim spec
+  local what="$3 ($unit.timer)"
+  if ! command -v systemctl >/dev/null; then
+    left 7.4 "$what: нет systemctl — задача hr.cli run $job своим способом"; return
+  fi
+  if [ -z "$(systemctl --user show -p FragmentPath --value "$unit.timer" 8>&- 2>/dev/null)" ] \
+      && [ ! -e "$UNITS_DIR/$unit.timer" ]; then
+    sample="$(systemctl --user show -p FragmentPath --value "$TIMER_SAMPLE" 8>&- 2>/dev/null || true)"
+    if [ -z "$sample" ] || [ ! -r "$sample" ]; then
+      left 7.4 "$what: нет образца $TIMER_SAMPLE (systemd пользователя) — поставьте по разделу"; return
+    fi
+    mkdir -p "$UNITS_DIR"
+    tsvc="$(mktemp "$UNITS_DIR/.$unit.service.XXXXXX")"
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        Description=*) line="Description=${TIMER_SERVICE_DESC[$job]}" ;;
+        ExecStart=*"hr.cli run collect_hh_daily"*) line="${line/hr.cli run collect_hh_daily/hr.cli run $job}"; got=1 ;;
+      esac
+      printf '%s\n' "$line"
+    done <"$sample" >"$tsvc"
+    if [ -z "$got" ]; then
+      rm -f "$tsvc"
+      left 7.4 "$what: в образце $sample нет ExecStart с hr.cli run collect_hh_daily"; return
+    fi
+    ttim="$(mktemp "$UNITS_DIR/.$unit.timer.XXXXXX")"
+    IFS='|' read -r -a spec <<<"${TIMER_SPEC[$job]}"
+    { printf '[Unit]\nDescription=%s\n\n[Timer]\n' "${TIMER_DESC[$job]}"
+      printf '%s\n' "${spec[@]}"
+      printf '\n[Install]\nWantedBy=timers.target\n'; } >"$ttim"
+    chmod 644 "$tsvc" "$ttim"
+    mv -f "$tsvc" "$UNITS_DIR/$unit.service"
+    mv -f "$ttim" "$UNITS_DIR/$unit.timer"
+    systemctl --user daemon-reload 8>&- || true
+  fi
+  if systemctl --user enable --now "$unit.timer" 8>&- >/dev/null 2>&1; then
+    DONE+=("$what: включён ($([ -n "$sample" ] && echo "юниты по образцу $TIMER_SAMPLE" || echo "юниты были"))")
+  else
+    left "$sect" "$what: systemctl --user enable --now не прошёл — systemctl --user status $unit.timer"
+  fi
+}
+
+# update.conf: дописать включённые таймеры в конец строки TIMERS (одна строка вида TIMERS="…", '…' или слово);
+# прежний файл — $BACKUP_DIR/update.conf.bak, новый — 600 (update.sh:44), подмена атомарно
+conf_add_timers() {  # $@ — юниты; 0 — дописаны
+  local line tmp q="'" re_dq re_sq re_w
+  re_dq='^([[:space:]]*TIMERS=)"([^"$`\\]*)"([[:space:]]*(#.*)?)$'
+  re_sq="^([[:space:]]*TIMERS=)${q}([^${q}]*)${q}([[:space:]]*(#.*)?)$"
+  re_w='^([[:space:]]*TIMERS=)([A-Za-z0-9@._-]*)([[:space:]]*(#.*)?)$'
+  [ "$(grep -c '^[[:space:]]*TIMERS=' "$CONF")" = 1 ] || return 1
+  tmp="$(mktemp "$ROOT/server/.update.conf.XXXXXX")"
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" =~ $re_dq ]] || [[ "$line" =~ $re_sq ]] || [[ "$line" =~ $re_w ]]; then
+      line="${BASH_REMATCH[1]}\"${BASH_REMATCH[2]:+${BASH_REMATCH[2]} }$*\"${BASH_REMATCH[3]}"
+    elif [[ "$line" =~ ^[[:space:]]*TIMERS= ]]; then
+      rm -f "$tmp"; return 1
+    fi
+    printf '%s\n' "$line"
+  done <"$CONF" >"$tmp"
+  bash -n "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  cp "$CONF" "$BACKUP_DIR/update.conf.bak" && chmod 600 "$BACKUP_DIR/update.conf.bak" \
+    || { rm -f "$tmp"; return 1; }
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$CONF"
+}
+do_timers_conf() {  # $1 раздел: дописываются только включённые — остановка невключённого таймера даёт ошибку
+  local name job unit add=()
+  while IFS='|' read -r name _; do
+    case "$name" in timer_*) job="${name#timer_}" ;; *) continue ;; esac
+    unit="${TIMER_UNIT[$job]}.timer"
+    [[ " ${TIMERS:-} " == *" $unit "* ]] && continue
+    systemctl --user is-enabled -q "$unit" 8>&- >/dev/null 2>&1 && add+=("$unit")
+  done < <(wanted_steps)
+  [ "${#add[@]}" != 0 ] || return 0
+  if conf_add_timers "${add[@]}"; then
+    TIMERS="${TIMERS:+$TIMERS }${add[*]}"
+    DONE+=("update.conf: в TIMERS дописаны ${add[*]} (прежний — $BACKUP_DIR/update.conf.bak)")
+  else
+    left "$1" "допишите ${add[*]} в конец строки TIMERS в server/update.conf (строка не одна или не разобрать)"
+  fi
+}
+
+# --- rescore_all (S7): один раз после перехода через v1.4.0 — по hr.cli job-done; обрыв SSH её не прерывает
+do_rescore_all() {
+  local rc=0 out
+  if [ "$(head_ver)" != "$LATEST" ]; then
+    left 9.4 "переоценка базы: код не на $LATEST — не проверить, сделана ли; повторите upgrade.sh"; return
+  fi
+  echo "Переоценка базы (rescore_all): от нескольких минут до получаса…"
+  out="$( (trap '' HUP; hr run rescore_all) 2>&1 )" || rc=$?
+  printf '%s\n' "$out"
+  if [ "$rc" = 0 ]; then
+    DONE+=("переоценка базы (rescore_all):$(sed -n '2s/^[[:space:]]*/ /p' <<<"$out")")
+  elif [[ "$out" == *"уже идёт"* ]]; then
+    left 9.4 "переоценка базы: сейчас идёт другая задача («уже идёт») — повторите upgrade.sh через несколько минут"
+  else
+    left 9.4 "переоценка базы не прошла (выход $rc) — повторите upgrade.sh; не пройдёт — вывод разработчику"
+  fi
+}
+
+# Действия шагов
 do_step() {  # $1 шаг, $2 раздел, $3 что
   case "$1" in
     tei) do_tei ;;
     env) do_env ;;
+    update) do_update ;;
+    timer_*) do_timer "${1#timer_}" "$2" "$3" ;;
+    timers_conf) do_timers_conf "$2" ;;
+    rescore_all) do_rescore_all ;;
     *) left "$2" "$3" ;;
   esac
 }
@@ -465,6 +631,7 @@ for s in "${WANTED[@]}"; do
     manual) left "$sect" "$what${ST_NOTE:+ — $ST_NOTE}" ;;
     need|after) do_step "$name" "$sect" "$what" ;;
   esac
+  [ -z "$FAILED" ] || break  # update.sh не прошёл — дальше не идём (S6)
 done
 
 # --- Отчёт файлом рядом с копией базы (600, хранятся 10 последних)
@@ -483,12 +650,18 @@ section() {  # $1 заголовок, дальше строки
   section "уже сделано" ${ALREADY[@]+"${ALREADY[@]}"}
   section "проверено" ${CHECKED[@]+"${CHECKED[@]}"}
   section "осталось руками (раздел ОБНОВЛЕНИЕ_портала.md)" ${MANUAL[@]+"${MANUAL[@]}"}
+  if [ -n "$UPDATE_OUT" ] && [ -f "$UPDATE_OUT" ]; then
+    echo "вывод update.sh:"
+    sed 's/^/  /' "$UPDATE_OUT"
+  fi
 } >"$REPORT"
 chmod 600 "$REPORT"
+[ -z "$UPDATE_OUT" ] || rm -f "$UPDATE_OUT"
 reports=("$BACKUP_DIR"/upgrade-*.txt)
 for ((i = 0; i < ${#reports[@]} - 10; i++)); do rm -f "${reports[i]}"; done
 echo
 cat "$REPORT"
 echo "отчёт: $REPORT"
+[ -z "$FAILED" ] || exit 1
 [ "${#MANUAL[@]}" = 0 ] || exit 3
 exit 0
