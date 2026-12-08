@@ -40,10 +40,16 @@ def listing(conn: psycopg.Connection, only: frozenset[int] | None = None) -> dic
                (SELECT count(*) FROM ops.candidate_stage cs                -- статус один на человека, этап — на пару
                 WHERE cs.vacancy_id = v.id AND cs.outcome IS NULL AND cs.cancelled_at IS NULL) AS in_work,
                coalesce(ss.state = 'proposed', false) AS stages_pending,
-               coalesce(ss.state = 'declined', false) AS stages_declined
+               coalesce(ss.state = 'declined', false) AS stages_declined, hl.hh_link
         FROM vacancy v JOIN role_profile rp ON rp.id = v.role_profile_id
         LEFT JOIN LATERAL (SELECT state FROM ops.stage_set WHERE vacancy_id = v.id
                            ORDER BY version DESC LIMIT 1) ss ON true
+        LEFT JOIN LATERAL (                                   -- hh-integration S1: действующая связь с вакансией hh
+            SELECT json_build_object('hh_vacancy_id', l.hh_vacancy_id, 'name', l.hh_name, 'area', l.hh_area,
+                                     'linked_at', l.linked_at, 'polled_at', l.polled_at, 'error', l.poll_error,
+                                     'responses', (SELECT count(*) FROM ops.hh_response r WHERE r.link_id = l.id))
+                   AS hh_link
+            FROM ops.hh_vacancy_link l WHERE l.vacancy_id = v.id AND l.unlinked_at IS NULL) hl ON true
         WHERE %s::bigint[] IS NULL OR v.id = ANY(%s)
         ORDER BY v.opened_at DESC, v.id DESC""", (list(only) if only is not None else None,) * 2)
     return {"open": [v for v in items if v["state"] in ("open", "on_hold")],
