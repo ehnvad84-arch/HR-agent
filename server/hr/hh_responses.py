@@ -2,7 +2,8 @@
 
 Одна вакансия hh — не больше одной вакансии портала, у вакансии портала — одна действующая связь (EXCLUDE в
 014_hh_integration.sql). Отвязка не удаляет строку: отклики остаются. Связь и отвязка — в audit_log (`edit`).
-К hh здесь не ходим: список активных вакансий и отклики передаёт вызывающий (hh.Api).
+Связь и приём отклика к hh не ходят: список активных вакансий и отклики передаёт вызывающий (hh.Api). К hh ходит только
+задача collect_hh_responses (ниже) — GET через hh.Api и общий шлюз ops.rate_gate.
 
 Откликнувшийся сразу кандидат (основание — сам прислал резюме) на «Отобранных резюме» связанной вакансии; контакт
 открывает рекрутер кнопкой (contact_hh). ФИО и контакты остаются в observation.raw и candidate.fio, в журнал не пишутся.
@@ -11,11 +12,17 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
+import httpx
 import psycopg
 
-from . import funnel, pipeline, stages
-from .db import j, one, rows, run, setting, val
+from . import funnel, hh, load_check, pipeline, quota, stages
+from .clock import SYSTEM, Clock
+from .config import get_config
+from .db import ConnFactory, j, one, rows, run, setting, val
+from .http import PageBudget, RateLimiter, client
+from .jobs import JobError, JobStats
 from .normalize import _dt, normalize
 
 HH_ID = re.compile(r"^[0-9]{1,20}$")
@@ -219,3 +226,193 @@ def _known(conn, nid: str, full: dict | None, now: datetime) -> str:
     pipeline.process(conn, src, normalize("hh", full), full, now, force=True)
     run(conn, "UPDATE ops.hh_response SET full_at = %s WHERE negotiation_id = %s", (now, nid))
     return "full"
+
+
+def attach_full(conn: psycopg.Connection, negotiation_id: str, full: dict, now: datetime) -> str:
+    """Полное резюме к уже принятому отклику (скачано позже, в пределах hh_response_resume_per_day): full | known."""
+    with conn.transaction():
+        return _known(conn, negotiation_id, full, now)
+
+
+# ------------------------------------------------------------------ задача collect_hh_responses (S2, S4)
+
+JOB = "collect_hh_responses"
+FULL_KEY = "hh_response_resume"   # свой суточный счёт в ops.daily_quota, не общий с поиском (hh_full_resume)
+DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+SLACK = timedelta(minutes=1)      # таймер тикает раз в 15 минут с разбросом в секунды: 30 минут — это 29 с лишним
+ARCHIVED = "на hh в архиве"
+MSK = ZoneInfo("Europe/Moscow")
+_limiter = RateLimiter()
+
+
+def _open_links(conn: psycopg.Connection) -> list[dict]:
+    """Действующие связи открытых вакансий: закрытая и на паузе не опрашиваются, курсор их ждёт."""
+    return rows(conn, """SELECT l.* FROM ops.hh_vacancy_link l JOIN vacancy v ON v.id = l.vacancy_id
+                         WHERE l.unlinked_at IS NULL AND v.state = 'open' ORDER BY l.id""")
+
+
+def _link_due(link: dict, now: datetime, every_min: float) -> bool:
+    return link["polled_at"] is None or link["polled_at"] <= now - timedelta(minutes=every_min) + SLACK
+
+
+def due(conn_factory: ConnFactory, now: datetime) -> str | None:
+    """None — пора опрашивать. Иначе причина, по которой такт таймера пропущен без запросов к hh и без записи в
+    журнал задач: не тот день или час (Москва) или опрос всех связанных вакансий был меньше hh_responses_every_min
+    назад. Без связанных вакансий прогон идёт (без запросов): журнал показывает, что таймер жив."""
+    local = now.astimezone(MSK)
+    with conn_factory() as conn:
+        days = setting(conn, "hh_responses_days", list(DAYS[:5]))
+        start, end = setting(conn, "hh_responses_hours", ["08:00", "20:00"])
+        every = float(setting(conn, "hh_responses_every_min", 30))
+        if DAYS[local.weekday()] not in days:
+            return "сегодня отклики hh не опрашиваются (настройка hh_responses_days)"
+        if not start <= f"{local:%H:%M}" < end:
+            return f"вне часов опроса откликов hh: {start}–{end} по Москве"
+        links = _open_links(conn)
+    if links and not any(_link_due(lk, now, every) for lk in links):
+        return f"отклики hh опрашиваются не чаще раза в {every:g} мин"
+    return None
+
+
+def _kind(collection: dict, item: dict) -> str:
+    """Приглашение — коллекция или состояние invitation; всё остальное — отклик. Только пометка: в воронку идут оба."""
+    return "invitation" if "invitation" in (collection.get("id"), (item.get("state") or {}).get("id")) else "response"
+
+
+def _mark(conn_factory: ConnFactory, link: dict, now: datetime, error: str | None = None,
+          cursor: datetime | None = None, seen: int | None = None, full: bool = False) -> None:
+    with conn_factory() as conn:
+        if full:
+            run(conn, """UPDATE ops.hh_vacancy_link SET polled_at = %s, poll_error = NULL, cursor_at = %s,
+                             seen_count = %s WHERE id = %s""", (now, cursor, seen, link["id"]))
+        else:
+            run(conn, "UPDATE ops.hh_vacancy_link SET polled_at = %s, poll_error = %s WHERE id = %s",
+                (now, error, link["id"]))
+
+
+def _walk(conn_factory: ConnFactory, api: hh.Api, link: dict, now: datetime, pages_left: int, counts: dict,
+          stats: JobStats) -> tuple[bool, datetime]:
+    """Все коллекции откликов вакансии, новые первыми, до страницы старше курсора. (пройдено ли целиком, самый
+    новый принятый отклик). Отклики старше курсора (у новой связи — linked_at) не берутся."""
+    cursor = link["cursor_at"] or link["linked_at"]
+    newest = cursor
+    for col in api.negotiations(link["hh_vacancy_id"]).get("collections") or []:
+        page = 0
+        while col.get("url"):
+            if pages_left <= 0:
+                return False, newest
+            d = api.collection(col["url"], page)
+            pages_left -= 1
+            older = False
+            for it in d.get("items") or []:
+                created = _dt(it.get("created_at"))
+                if created is not None and created < cursor:
+                    older = True
+                    continue
+                with conn_factory() as conn:
+                    counts[accept(conn, link, it, _kind(col, it), now)] += 1
+                stats.seen += 1
+                newest = max(newest, created or newest)
+            page += 1
+            if older or page >= int(d.get("pages") or 1):
+                break
+    return True, newest
+
+
+def _poll(conn_factory: ConnFactory, api: hh.Api, link: dict, active: dict, max_pages: int, now: datetime,
+          counts: dict, stats: JobStats) -> None:
+    """Одна связанная вакансия: глубже списка вакансий — только при смене counters.invitations_and_responses.
+    Курсор и seen_count сдвигаются только после полного прохода; прерванный добирает следующий опрос."""
+    hv = active.get(link["hh_vacancy_id"])
+    if hv is None:
+        stats.skipped += 1
+        return _mark(conn_factory, link, now, ARCHIVED)
+    counter = (hv.get("counters") or {}).get("invitations_and_responses")
+    if counter is not None and counter == link["seen_count"]:
+        return _mark(conn_factory, link, now)
+    try:
+        complete, newest = _walk(conn_factory, api, link, now, max_pages, counts, stats)
+    except httpx.HTTPStatusError as e:   # 5xx — после повторов hh.Api; 404 — вакансию на hh убрали в архив
+        stats.skipped += 1
+        return _mark(conn_factory, link, now, ARCHIVED if e.response.status_code == 404
+                     else hh.REFUSALS["hh_unavailable"])
+    except (httpx.TransportError, hh.ForeignUrl):
+        stats.skipped += 1
+        return _mark(conn_factory, link, now, hh.REFUSALS["hh_unavailable"])
+    except stages.Conflict:   # вакансию закрыли или поставили на паузу во время опроса
+        return _mark(conn_factory, link, now)
+    if not complete:
+        stats.note = f"предел {max_pages} страниц откликов вакансии за опрос — остальное следующим опросом"
+        return _mark(conn_factory, link, now)
+    _mark(conn_factory, link, now, cursor=newest, seen=counter, full=True)
+
+
+def _fill_full(conn_factory: ConnFactory, api: hh.Api, link_ids: list[int], cap: int, now: datetime, counts: dict,
+               stats: JobStats) -> None:
+    """Полные резюме принятых откликов по resume.url (topic_id — id отклика), старые первыми, до
+    hh_response_resume_per_day в сутки. Не скачанное — в воронке с коротким, полное — следующим прогоном."""
+    with conn_factory() as conn:
+        todo = rows(conn, """
+            SELECT r.negotiation_id, o.raw->>'url' AS url
+            FROM ops.hh_response r
+            JOIN observation o ON o.external_id = r.resume_id
+                              AND o.source_id = (SELECT id FROM source WHERE code = 'hh')
+            WHERE r.link_id = ANY(%s) AND r.full_at IS NULL AND r.candidate_id IS NOT NULL
+            ORDER BY r.received_at, r.negotiation_id""", (link_ids,))
+    for t in todo:
+        if not quota.take(conn_factory, FULL_KEY, cap, now=now):
+            stats.note = (f"Предел полных резюме откликов hh на сегодня исчерпан: {cap} из {cap}. Отклики уже в "
+                          "воронке, полные резюме — следующим прогоном.")
+            return
+        try:
+            full = api.get_url(t["url"] or "", {"topic_id": t["negotiation_id"]})
+        except hh.ViewLimitExceeded:
+            stats.note = f"{hh.REFUSALS['view_limit']} — полные резюме откликов следующим прогоном"
+            return
+        except (httpx.HTTPError, hh.ForeignUrl):
+            stats.errors += 1
+            continue
+        with conn_factory() as conn:
+            counts[attach_full(conn, t["negotiation_id"], full, now)] += 1
+
+
+def collect_hh_responses(conn_factory: ConnFactory, *, http: httpx.Client | None = None, clock: Clock | None = None,
+                         limiter: RateLimiter | None = None, **_) -> JobStats:
+    """Задача collect_hh_responses (таймер раз в 15 минут, когда пора — due): новые отклики и приглашения связанных
+    открытых вакансий — на «Отобранные резюме» (accept), затем полные резюме в пределах суток. Отказ hh (вход,
+    доступ к откликам, капча, 429, hh не отвечает) — прогон пропущен: причина — в журнале задачи и у связи вакансии,
+    тревога отделу персонала не чаще load_alarm_repeat_hours. В журнал — только числа."""
+    clock = clock or SYSTEM
+    now = clock.now()
+    stats = JobStats()
+    counts = dict.fromkeys(("new", "repeated", "known", "no_resume", "full"), 0)
+    with conn_factory() as conn:
+        every = float(setting(conn, "hh_responses_every_min", 30))
+        links = [lk for lk in _open_links(conn) if _link_due(lk, now, every)]
+        max_pages = int(setting(conn, "hh_responses_max_pages", 100))
+        cap = int(setting(conn, "hh_response_resume_per_day", 300))
+        budget = PageBudget(int(setting(conn, "crawl_max_pages", 2000)), stats)
+    stats.extra = {"vacancies": len(links), **counts}
+    if not links:
+        return stats
+    api = hh.Api(conn_factory, http or client(get_config().hh_user_agent), clock, limiter or _limiter, budget)
+    done: set[int] = set()
+    try:
+        active = {str(v.get("id")): v for v in api.vacancies()}
+        for link in links:
+            _poll(conn_factory, api, link, active, max_pages, now, counts, stats)
+            done.add(link["id"])
+        _fill_full(conn_factory, api, [lk["id"] for lk in links], cap, now, counts, stats)
+    except hh.BudgetExhausted:
+        pass   # PageBudget записал причину в stats.note; курсоры недошедших вакансий на месте
+    except (JobError, httpx.HTTPError) as e:
+        text = hh.REFUSALS[hh.refusal(e)]
+        with conn_factory() as conn:
+            run(conn, "UPDATE ops.hh_vacancy_link SET polled_at = %s, poll_error = %s WHERE id = ANY(%s)",
+                (now, text, [lk["id"] for lk in links if lk["id"] not in done]))
+            load_check.notify(conn, JOB, "alarm", text, now)
+        raise (type(e) if isinstance(e, JobError) else JobError)(text) from e
+    finally:
+        stats.extra = {"vacancies": len(links), **counts}
+        stats.new, stats.changed = counts["new"], counts["full"]
+    return stats

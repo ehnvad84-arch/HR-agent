@@ -1,17 +1,22 @@
 """T3 hh-integration: связь вакансии портала с вакансией hh (S1) — список активных вакансий компании на hh, связь,
 смена, отвязка, права и отказы hh (S4). T4: приём одного отклика или приглашения (S2). Сеть не используется: всё на
-заглушке hh."""
+заглушке hh. T5: задача collect_hh_responses — опрос откликов связанных вакансий (S2, S4)."""
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import json
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
 from factories import hh_item, profile, source, user, weak_item
-from test_hh_client import FakeHH, hh_env  # noqa: F401  (hh_env — autouse: ключи и токен hh на заглушке)
+from test_hh_client import FakeHH, hh_env, hh_error  # noqa: F401  (hh_env — autouse: ключи и токен hh на заглушке)
 
-from hr import auth, db, hh_responses
+from hr import auth, db, hh, hh_responses, jobs, tasks
+from hr.clock import FakeClock
 from hr.deps import get_hh_http
+from hr.http import RateLimiter
 from hr.main import app
 
 ACTIVE = [
@@ -450,3 +455,330 @@ def test_s02_fio_and_contacts_not_in_logs(conn, s2, caplog):
     caplog.set_level("DEBUG")
     accept(conn, s2, negotiation())
     assert "Тестовый" not in caplog.text and "900 000" not in caplog.text
+
+
+# ------------------------------------------------------------------ T5: задача collect_hh_responses (S2, S4)
+
+class RespFake(FakeHH):
+    """Заглушка hh для опроса откликов: активные вакансии со счётчиком, коллекции откликов по вакансии hh
+    (cols[(hh_id, коллекция)] — страницы элементов, новые первыми), полные резюме, отказы по вакансии hh."""
+
+    def __init__(self, counters=None, cols=None, neg_errors=None, resume_reply=None, **kw):
+        super().__init__(**kw)
+        self.counters = counters if counters is not None else {"9101": 1}
+        self.cols = cols or {}
+        self.neg_errors = neg_errors or {}
+        self.resume_reply = resume_reply
+
+    def __call__(self, req: httpx.Request) -> httpx.Response:
+        p, q = req.url.path, dict(req.url.params)
+        if p == "/token" or self.reply is not None:
+            return super().__call__(req)
+        self.calls.append((req.method, p, q))
+        if p == "/employers/777/vacancies/active":
+            items = [{"id": v, "name": f"Вакансия {v}", "counters": {"invitations_and_responses": n}}
+                     for v, n in self.counters.items()]
+            return httpx.Response(200, json={"items": items, "pages": 1, "page": 0, "found": len(items)})
+        if p == "/negotiations":
+            v = q["vacancy_id"]
+            if v in self.neg_errors:
+                return self.neg_errors[v]
+            return httpx.Response(200, json={"collections": [
+                {"id": c, "url": f"https://api.hh.ru/negotiations/{c}?vacancy_id={v}"}
+                for (vv, c) in self.cols if vv == v]})
+        if p.startswith("/negotiations/"):
+            pages = self.cols[(q["vacancy_id"], p.split("/")[2])]
+            page = int(q.get("page", 0))
+            return httpx.Response(200, json={"items": pages[page] if page < len(pages) else [],
+                                             "pages": len(pages), "page": page, "per_page": int(q["per_page"])})
+        if p.startswith("/resumes/"):
+            if self.resume_reply is not None:
+                return self.resume_reply
+            rid = p.split("/")[2]
+            short = next(it["resume"] for pages in self.cols.values() for pg in pages for it in pg
+                         if it["resume"]["id"] == rid)
+            return httpx.Response(200, json=dict(short, about="полное резюме",
+                                                 skill_set=[*short["skill_set"], "учёт на складе"]))
+        return httpx.Response(404)
+
+    def paths(self, since=0) -> list[str]:
+        return [c[1] for c in self.calls[since:] if c[1] != "/token"]
+
+
+T0 = NOW   # вторник 08.12.2026, 12:00 по Москве
+LINKED = T0 - timedelta(days=2)
+
+
+def resp(n, created, state="response", owner=None):
+    """Отклик hh: у каждого номера — свой человек (своё резюме, owner.id и место работы)."""
+    it = negotiation(f"n{n}", rid=f"r-{n}", owner=owner or f"own-{n}", state=state, title=f"Кладовщик {n}",
+                     experience=[{"company": f"Склад №{n}", "position": "Кладовщик", "start": "2024-01-01",
+                                  "end": None}])
+    it["created_at"] = created.isoformat()
+    return it
+
+
+@pytest.fixture
+def rclock():
+    return FakeClock(T0)
+
+
+@pytest.fixture
+def s5(conn, s2):
+    db.run(conn, "UPDATE ops.hh_vacancy_link SET linked_at = %s WHERE id = %s", (LINKED, s2["link"]["id"]))
+    return s2
+
+
+def collect(conn_factory, fake, clock):
+    return tasks.run("collect_hh_responses", conn_factory, http=fake.client(), clock=clock,
+                     limiter=RateLimiter(clock))
+
+
+def link_row(conn, lid):
+    return db.one(conn, "SELECT cursor_at, seen_count, polled_at, poll_error FROM ops.hh_vacancy_link WHERE id = %s",
+                  (lid,))
+
+
+def job_runs(conn):
+    return db.rows(conn, "SELECT ok, error, stats FROM ops.job_run WHERE job = 'collect_hh_responses' ORDER BY id")
+
+
+def test_s02_collect_responses_and_invitations_into_selected(conn, conn_factory, s5, rclock):
+    """Новые отклики и приглашения связанной вакансии — на «Отобранные резюме»; курсор — самый новый отклик,
+    счётчик hh запомнен; к hh только GET; итог — в журнале задачи (только числа)."""
+    h1, h2, h3 = T0 - timedelta(hours=3), T0 - timedelta(hours=2), T0 - timedelta(hours=1)
+    f = RespFake(counters={"9101": 3}, cols={("9101", "response"): [[resp(2, h2), resp(1, h1)]],
+                                             ("9101", "invitation"): [[resp(3, h3, state="invitation")]]})
+    res = collect(conn_factory, f, rclock)
+    assert res.ok, res.error
+    assert res.stats.new == 3 and res.stats.extra["new"] == 3 and res.stats.extra["vacancies"] == 1
+    kinds = {r["negotiation_id"]: r["kind"] for r in db.rows(conn, "SELECT negotiation_id, kind FROM ops.hh_response")}
+    assert kinds == {"n1": "response", "n2": "response", "n3": "invitation"}
+    assert db.val(conn, """SELECT count(*) FROM ops.candidate_stage WHERE vacancy_id = %s AND report_row = 'selected'
+                           AND cancelled_at IS NULL""", (s5["vid"],)) == 3
+    assert link_row(conn, s5["link"]["id"]) == {"cursor_at": h3, "seen_count": 3, "polled_at": T0, "poll_error": None}
+    runs = job_runs(conn)
+    assert len(runs) == 1 and runs[0]["ok"] and runs[0]["stats"]["extra"]["new"] == 3
+    assert {c[0] for c in f.calls if c[1] != "/token"} == {"GET"}
+
+
+def test_s02_responses_before_link_not_taken_and_paging_stops(conn, conn_factory, s5, rclock):
+    """Отклики до связи не берутся; страница старше курсора — последняя, дальше не идём."""
+    f = RespFake(cols={("9101", "response"): [[resp(1, T0 - timedelta(hours=1)), resp(2, LINKED - timedelta(hours=1))],
+                                              [resp(3, LINKED - timedelta(days=1))]]})
+    assert collect(conn_factory, f, rclock).ok
+    assert [r["negotiation_id"] for r in db.rows(conn, "SELECT negotiation_id FROM ops.hh_response")] == ["n1"]
+    pages = [c[2].get("page") for c in f.calls if c[1] == "/negotiations/response"]
+    assert pages == ["0"]
+
+
+def test_s02_counter_unchanged_no_deeper_changed_goes_to_cursor(conn, conn_factory, s5, rclock):
+    """Счётчик hh не изменился — один запрос списка вакансий. Изменился — до страницы старше курсора: новый
+    отклик принят, тот же человек другим резюме — повтор без новой отметки, уже принятый — без записи."""
+    h1 = T0 - timedelta(hours=1)
+    f = RespFake(counters={"9101": 1}, cols={("9101", "response"): [[resp(1, h1)]]})
+    assert collect(conn_factory, f, rclock).ok
+    rclock.advance(31 * 60)
+    n, t2 = len(f.calls), rclock.now()
+    res = collect(conn_factory, f, rclock)
+    assert res.ok and f.paths(n) == ["/employers/777/vacancies/active"]
+    assert link_row(conn, s5["link"]["id"])["polled_at"] == t2
+    rclock.advance(31 * 60)
+    h4, h5 = rclock.now() - timedelta(minutes=5), rclock.now() - timedelta(minutes=10)
+    f.counters["9101"] = 3
+    f.cols[("9101", "response")] = [[resp(4, h4), resp(5, h5, owner="own-1"), resp(1, h1)],
+                                    [resp(6, h1 - timedelta(minutes=1))], [resp(7, LINKED)]]
+    n = len(f.calls)
+    res = collect(conn_factory, f, rclock)
+    assert res.ok and (res.stats.extra["new"], res.stats.extra["repeated"], res.stats.extra["known"]) == (1, 1, 1)
+    assert [c[2]["page"] for c in f.calls[n:] if c[1] == "/negotiations/response"] == ["0", "1"]
+    assert db.val(conn, "SELECT count(*) FROM ops.hh_response WHERE negotiation_id = 'n6'") == 0
+    row = link_row(conn, s5["link"]["id"])
+    assert row["cursor_at"] == h4 and row["seen_count"] == 3
+    cid = db.val(conn, "SELECT candidate_id FROM ops.hh_response WHERE negotiation_id = 'n1'")
+    assert db.val(conn, "SELECT repeated FROM ops.hh_response WHERE negotiation_id = 'n5'") is True
+    assert len(stages_of(conn, cid)) == 1
+
+
+@pytest.mark.parametrize("when, why", [
+    (datetime(2026, 12, 8, 18, 0, tzinfo=UTC), "вне часов"),     # 21:00 по Москве
+    (datetime(2026, 12, 8, 4, 59, tzinfo=UTC), "вне часов"),     # 07:59
+    (datetime(2026, 12, 12, 9, 0, tzinfo=UTC), "не опрашиваются"),  # суббота
+])
+def test_s02_outside_hours_and_days_no_requests_no_journal(conn, conn_factory, s5, when, why):
+    f = RespFake(cols={("9101", "response"): [[resp(1, LINKED + timedelta(hours=1))]]})
+    res = collect(conn_factory, f, FakeClock(when))
+    assert res.ok and why in res.stats.note
+    assert f.paths() == [] and job_runs(conn) == []
+
+
+def test_s02_not_more_often_than_every_min(conn, conn_factory, s5, rclock):
+    f = RespFake(cols={("9101", "response"): [[resp(1, T0 - timedelta(hours=1))]]})
+    assert collect(conn_factory, f, rclock).ok
+    rclock.advance(15 * 60)
+    n = len(f.calls)
+    res = collect(conn_factory, f, rclock)
+    assert res.ok and "не чаще" in res.stats.note
+    assert f.paths(n) == [] and len(job_runs(conn)) == 1
+    db.run(conn, "UPDATE settings SET value = '10' WHERE key = 'hh_responses_every_min'")
+    assert collect(conn_factory, f, rclock).ok and len(job_runs(conn)) == 2
+
+
+def test_s02_page_limit_interrupts_cursor_stays_next_run_continues(conn, conn_factory, s5, rclock):
+    """Предел страниц вакансии за опрос: принятое остаётся, курсор и счётчик не сдвигаются — следующий опрос
+    добирает."""
+    db.run(conn, "UPDATE settings SET value = '1' WHERE key = 'hh_responses_max_pages'")
+    h1, h2 = T0 - timedelta(hours=1), T0 - timedelta(hours=2)
+    f = RespFake(counters={"9101": 2}, cols={("9101", "response"): [[resp(1, h1)], [resp(2, h2)]]})
+    res = collect(conn_factory, f, rclock)
+    assert res.ok and res.stats.extra["new"] == 1 and "страниц" in res.stats.note
+    row = link_row(conn, s5["link"]["id"])
+    assert (row["cursor_at"], row["seen_count"]) == (None, None)
+    db.run(conn, "UPDATE settings SET value = '100' WHERE key = 'hh_responses_max_pages'")
+    rclock.advance(31 * 60)
+    res = collect(conn_factory, f, rclock)
+    assert res.ok and (res.stats.extra["new"], res.stats.extra["known"]) == (1, 1)
+    row = link_row(conn, s5["link"]["id"])
+    assert (row["cursor_at"], row["seen_count"]) == (h1, 2)
+
+
+def test_s02_full_resumes_up_to_daily_cap_rest_next_day(conn, conn_factory, s5, rclock):
+    """Полные резюме — по resume.url отклика (с topic_id), до hh_response_resume_per_day в сутки; исчерпан —
+    отклик в воронке с коротким, полное — следующим прогоном после смены суток."""
+    db.run(conn, "UPDATE settings SET value = '1' WHERE key = 'hh_response_resume_per_day'")
+    f = RespFake(counters={"9101": 2}, cols={("9101", "response"): [[resp(2, T0 - timedelta(hours=1)),
+                                                                      resp(1, T0 - timedelta(hours=2))]]})
+    res = collect(conn_factory, f, rclock)
+    assert res.ok and res.stats.extra["full"] == 1 and "Предел полных резюме" in res.stats.note
+    got = [c for c in f.calls if c[1].startswith("/resumes/")]
+    assert got == [("GET", "/resumes/r-1", {"topic_id": "n1"})]
+    full = {r["negotiation_id"]: r["full_at"] for r in db.rows(conn, "SELECT negotiation_id, full_at FROM "
+                                                                    "ops.hh_response")}
+    assert full["n1"] is not None and full["n2"] is None
+    assert db.val(conn, "SELECT raw->>'about' FROM observation WHERE external_id = 'r-1'") == "полное резюме"
+    assert db.val(conn, "SELECT count(*) FROM ops.candidate_stage") == 2
+    rclock.advance(31 * 60)
+    n = len(f.calls)
+    assert collect(conn_factory, f, rclock).ok and not [p for p in f.paths(n) if p.startswith("/resumes/")]
+    rclock.advance(days=1)
+    n = len(f.calls)
+    res = collect(conn_factory, f, rclock)
+    assert res.ok and res.stats.extra["full"] == 1
+    assert [p for p in f.paths(n) if p.startswith("/resumes/")] == ["/resumes/r-2"]
+    assert db.val(conn, "SELECT count(*) FROM ops.hh_response WHERE full_at IS NULL") == 0
+
+
+def test_s02_view_limit_keeps_responses_without_full(conn, conn_factory, s5, rclock):
+    f = RespFake(cols={("9101", "response"): [[resp(1, T0 - timedelta(hours=1))]]},
+                 resume_reply=hh_error(403, "view_limit_exceeded"))
+    res = collect(conn_factory, f, rclock)
+    assert res.ok and res.stats.extra["new"] == 1 and "просмотров" in res.stats.note
+    assert db.val(conn, "SELECT full_at FROM ops.hh_response") is None
+    assert db.val(conn, "SELECT count(*) FROM ops.candidate_stage") == 1
+
+
+def test_s02_closed_and_on_hold_not_polled_reopened_catches_up(conn, conn_factory, s5, rclock):
+    """Вакансия на паузе и закрытая не опрашиваются; после «Снять с паузы» опрос добирает отклики паузы."""
+    f = RespFake(cols={("9101", "response"): [[resp(1, T0 - timedelta(hours=1))]]})
+    for state in ("on_hold", "closed"):
+        db.run(conn, "UPDATE vacancy SET state = %s, close_comment = 'закрыта' WHERE id = %s", (state, s5["vid"]))
+        res = collect(conn_factory, f, rclock)
+        assert res.ok and res.stats.extra["vacancies"] == 0
+    assert f.paths() == [] and db.val(conn, "SELECT count(*) FROM ops.hh_response") == 0
+    db.run(conn, "UPDATE vacancy SET state = 'open', close_comment = NULL WHERE id = %s", (s5["vid"],))
+    res = collect(conn_factory, f, rclock)
+    assert res.ok and res.stats.extra["new"] == 1
+
+
+def second_link(conn, s2, prof, boss, hh_id="9102"):
+    from hr import vacancies
+    vid = vacancies.create(conn, prof["id"], "Второй схемотехник", s2["rec"], hiring_manager_id=boss)
+    return db.val(conn, """INSERT INTO ops.hh_vacancy_link (vacancy_id, hh_vacancy_id, linked_at)
+                           VALUES (%s, %s, %s) RETURNING id""", (vid, hh_id, LINKED))
+
+
+@pytest.mark.parametrize("problem, error", [
+    ("not_active", "на hh в архиве"),
+    ("404", "на hh в архиве"),
+    ("502", "hh не отвечает"),
+])
+def test_s04_vacancy_problem_skips_only_that_vacancy(conn, conn_factory, s5, prof, boss, rclock, problem, error):
+    lid2 = second_link(conn, s5, prof, boss)
+    f = RespFake(counters={"9101": 1, "9102": 1},
+                 cols={("9101", "response"): [[resp(1, T0 - timedelta(hours=1))]],
+                       ("9102", "response"): [[resp(2, T0 - timedelta(hours=1))]]})
+    if problem == "not_active":
+        del f.counters["9102"]
+    else:
+        f.neg_errors["9102"] = httpx.Response(int(problem))
+    res = collect(conn_factory, f, rclock)
+    assert res.ok and res.stats.extra["new"] == 1 and res.stats.skipped == 1
+    assert link_row(conn, lid2)["poll_error"] == error and link_row(conn, lid2)["polled_at"] == T0
+    assert link_row(conn, s5["link"]["id"])["poll_error"] is None
+    assert db.val(conn, "SELECT count(*) FROM notification WHERE body->>'job' = 'collect_hh_responses'") == 0
+
+
+@pytest.mark.parametrize("reply, code", [
+    (hh_error(403, "x"), "hh_no_access"),
+    (hh_error(401, "bad_authorization", "oauth"), "hh_auth"),
+    (hh_error(429, "x"), "hh_unavailable"),
+    (hh_error(403, "captcha_required"), "hh_unavailable"),
+    (httpx.Response(502), "hh_unavailable"),
+])
+def test_s04_hh_refuses_run_skipped_reason_in_schema_alarm_not_repeated(conn, conn_factory, s5, rclock, reply,
+                                                                         code):
+    """hh недоступен или нет доступа к откликам: опрос пропущен, причина — в журнале задачи («Схема») и у связи
+    вакансии; тревога отделу персонала — не чаще load_alarm_repeat_hours; остальное работает."""
+    text = hh.REFUSALS[code]
+    f = RespFake(reply=reply)
+    res = collect(conn_factory, f, rclock)
+    assert not res.ok and res.error == text
+    assert [(r["ok"], r["error"]) for r in job_runs(conn)] == [(False, text)]
+    assert link_row(conn, s5["link"]["id"])["poll_error"] == text
+    alarms = "SELECT count(*) FROM notification WHERE kind = 'load_alarm' AND body->>'job' = 'collect_hh_responses'"
+    assert db.val(conn, alarms) == 1
+    assert db.val(conn, "SELECT body->>'title' FROM notification WHERE body->>'job' = 'collect_hh_responses'") \
+        .startswith("Отклики hh")
+    rclock.advance(31 * 60)
+    assert not collect(conn_factory, f, rclock).ok
+    assert len(job_runs(conn)) == 2 and db.val(conn, alarms) == 1
+    assert db.val(conn, "SELECT count(*) FROM ops.hh_response") == 0
+
+
+def test_s02_daily_collection_lock_does_not_block_responses(conn, conn_factory, s5, rclock):
+    """Своя блокировка задачи: сбор hh в 18:00 (source:hh) опрос откликов не держит."""
+    assert "source:hh" not in tasks.TASKS["collect_hh_responses"].locks
+    f = RespFake(cols={("9101", "response"): [[resp(1, T0 - timedelta(hours=1))]]})
+    with jobs.try_lock("source:hh") as got:
+        assert got
+        res = collect(conn_factory, f, rclock)
+    assert res.ok and res.stats.extra["new"] == 1
+
+
+def test_s02_fio_and_contacts_not_in_job_log(conn, conn_factory, s5, rclock, caplog):
+    caplog.set_level("DEBUG")
+    f = RespFake(cols={("9101", "response"): [[resp(1, T0 - timedelta(hours=1))]]})
+    assert collect(conn_factory, f, rclock).ok
+    logged = caplog.text + json.dumps(job_runs(conn), default=str, ensure_ascii=False)
+    assert "Тестовый" not in logged and "900 000" not in logged
+
+
+SERVER = Path(__file__).resolve().parents[1]
+
+
+def test_s02_task_registered_with_timer_schedule_and_title():
+    """Задача в реестре и в hr.cli run; таймер раз в 15 минут в install_autostart.sh и в TIMERS; название и
+    расписание — для проверки загрузок, но не в LOADS (иначе письмо после каждого опроса)."""
+    from hr import load_check
+    assert "collect_hh_responses" in tasks.TASKS
+    text = (SERVER / "scripts" / "install_autostart.sh").read_text()
+    assert "hr.cli run collect_hh_responses" in text
+    timer = re.search(r'ruware-hh-responses\.timer" <<EOF(.*?)\nEOF', text, re.S).group(1)
+    assert "OnCalendar=*:0/15" in timer
+    enable = re.search(r"enable --now (.*?)\n(?!\s)", text, re.S).group(1)
+    assert "ruware-hh-responses.timer" in enable
+    conf = (SERVER / "update.conf.example").read_text()
+    assert "ruware-hh-responses.timer" in re.search(r'^TIMERS="(.*)"$', conf, re.M).group(1)
+    assert load_check.TITLES["collect_hh_responses"] == "Отклики hh"
+    assert load_check.SCHEDULE["collect_hh_responses"] == ({0, 1, 2, 3, 4}, 8, 0)
+    assert "collect_hh_responses" not in load_check.LOADS

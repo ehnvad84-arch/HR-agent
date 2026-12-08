@@ -61,6 +61,8 @@ def test_watchdog_missed_and_stuck(conn, conn_factory):
            (datetime(2026, 11, 2, 22, 0, tzinfo=UTC),))   # вторник 01:00 МСК — началась и зависла
     db.run(conn, "INSERT INTO ops.job_run (job, started_at, finished_at) VALUES ('reembed_night', %s, %s)",
            (datetime(2026, 11, 2, 23, 30, tzinfo=UTC), datetime(2026, 11, 3, 3, 30, tzinfo=UTC)))   # ночь прошла
+    db.run(conn, "INSERT INTO ops.job_run (job, started_at, finished_at) VALUES ('collect_hh_responses', %s, %s)",
+           (datetime(2026, 11, 3, 5, 0, tzinfo=UTC), datetime(2026, 11, 3, 5, 1, tzinfo=UTC)))   # отклики hh, 08:00
 
     class C:
         def now(self):
