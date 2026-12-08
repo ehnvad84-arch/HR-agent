@@ -7,11 +7,19 @@ import json
 import sys
 from pathlib import Path
 
+import psycopg
+
 from . import auth, crypto, db, hh, release, version
 from .clock import SYSTEM
 from .config import get_config
 from .http import client
 from .jobs import JobError
+
+
+def _version_arg(v: str) -> str:
+    if release.parse_version(v) is None:
+        raise argparse.ArgumentTypeError(f"версия — vX.Y.Z, а не {v}")
+    return v
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,6 +48,10 @@ def main(argv: list[str] | None = None) -> int:
     jr.add_argument("--failed", action="store_true")
     jr.add_argument("--error")
     jr.add_argument("--stats", type=json.loads, default=None, help="JSON с цифрами итога")
+    jd = sub.add_parser("job-done", help="сделана ли задача после перехода через версию "
+                                         "(выход 0 — сделана или не нужна, 6 — нужна, 1 — база недоступна)")
+    jd.add_argument("job")
+    jd.add_argument("--after-crossing", required=True, dest="after", type=_version_arg, metavar="vX.Y.Z")
     sub.add_parser("db-size", help="размер базы в байтах (место под копию)")
     sub.add_parser("gen-key", help="сгенерировать SECRETS_KEY для .env")
     sub.add_parser("hh-auth", help="одноразовая ссылка авторизации hh (действует 10 минут)")
@@ -114,6 +126,20 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "job-record":
         with db.tx() as conn:
             release.job_record(conn, args.job, not args.failed, args.error, args.stats)
+    elif args.cmd == "job-done":
+        try:
+            with db.tx() as conn:
+                status, at = release.job_done_after_crossing(conn, args.job, args.after)
+        except psycopg.Error as e:
+            print(f"job-done: база недоступна — {type(e).__name__}", file=sys.stderr)
+            return 1
+        if status == "not_needed":
+            print(f"{args.job}: не нужно — перехода через {args.after} в журнале версий нет")
+        elif status == "done":
+            print(f"{args.job}: уже сделано {at:%d.%m.%Y %H:%M} после перехода через {args.after}")
+        else:
+            print(f"{args.job}: нужно — после перехода через {args.after} ({at:%d.%m.%Y %H:%M}) удачного прогона нет")
+            return 6
     elif args.cmd == "db-size":
         with db.tx() as conn:
             print(db.val(conn, "SELECT pg_database_size(current_database())"))

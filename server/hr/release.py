@@ -119,3 +119,37 @@ def job_record(conn: psycopg.Connection, job: str, ok: bool, error: str | None =
     """Итог задачи, которая идёт вне hr (копия базы db_copy): строка ops.job_run, видна в «Схеме»."""
     return db.val(conn, """INSERT INTO ops.job_run (job, finished_at, ok, stats, error)
                            VALUES (%s, now(), %s, %s, %s) RETURNING id""", (job, ok, db.j(stats or {}), error))
+
+
+_VERSION = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+
+
+def parse_version(v: str | None) -> tuple[int, int, int] | None:
+    """`vX.Y.Z` → (X, Y, Z) для сравнения чисел: v1.10.0 > v1.4.0. Иное — None."""
+    m = _VERSION.match((v or "").strip())
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+
+
+def job_done_after_crossing(conn: psycopg.Connection, job: str, ver: str) -> tuple[str, Any]:
+    """Сделана ли задача job после перехода через версию ver (one-step-upgrade S3, S7).
+
+    Переход — последняя удачная запись ops.release вида update с to_version ≥ ver и from_version пустой или < ver;
+    откат и возврат дают новый переход. Факт — удачный завершённый прогон ops.job_run, начатый после перехода.
+    Возвращает ("not_needed", None) — перехода нет; ("done", время прогона); ("needed", время перехода).
+    """
+    x = parse_version(ver)
+    if x is None:
+        raise ValueError(f"версия — vX.Y.Z, а не {ver}")
+    crossing = None
+    for r in db.rows(conn, """SELECT from_version, to_version, coalesce(finished_at, started_at) AS at
+                              FROM ops.release WHERE ok AND kind = 'update'
+                              ORDER BY coalesce(finished_at, started_at) DESC, id DESC"""):
+        to, frm = parse_version(r["to_version"]), parse_version(r["from_version"])
+        if to is not None and to >= x and (not (r["from_version"] or "").strip() or (frm is not None and frm < x)):
+            crossing = r["at"]
+            break
+    if crossing is None:
+        return "not_needed", None
+    done = db.val(conn, """SELECT max(finished_at) FROM ops.job_run
+                           WHERE job = %s AND ok AND finished_at IS NOT NULL AND started_at > %s""", (job, crossing))
+    return ("done", done) if done is not None else ("needed", crossing)

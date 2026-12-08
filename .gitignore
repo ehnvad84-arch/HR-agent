@@ -5,6 +5,7 @@ __pycache__/
 .venvs/
 .releases/
 update.conf
+.update.conf.*
 data/
 .pytest_cache/
 .env

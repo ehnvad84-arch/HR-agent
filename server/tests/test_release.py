@@ -3,6 +3,7 @@ import hashlib
 import re
 import shutil
 import subprocess
+from contextlib import contextmanager
 
 import pytest
 from factories import user
@@ -217,6 +218,117 @@ def test_cli_job_record(conn, cli):
     assert ok["ok"] is True and ok["stats"] == {"bytes": 1024} and ok["finished_at"] is not None
     assert bad["ok"] is False and bad["error"] == "мало места"
     assert cli("jobs-running")[0] == 0
+
+
+# --- one-step-upgrade: «rescore_all уже делали» (S3, S7) — hr.cli job-done --after-crossing ---
+
+def _rel(conn, frm, to, at, kind="update", ok=True):
+    db.run(conn, """INSERT INTO ops.release (kind, from_version, to_version, started_at, finished_at, ok)
+                    VALUES (%s, %s, %s, %s::timestamptz - interval '1 minute', %s, %s)""", (kind, frm, to, at, at, ok))
+
+
+def _run(conn, job, at, ok=True):
+    db.run(conn, """INSERT INTO ops.job_run (job, started_at, finished_at, ok)
+                    VALUES (%s, %s, %s::timestamptz + interval '10 minutes', %s)""", (job, at, at, ok))
+
+
+@pytest.fixture
+def journal(conn):
+    db.run(conn, "DELETE FROM ops.release")
+    db.run(conn, "DELETE FROM ops.job_run")
+    return conn
+
+
+def _done(cli, job="rescore_all", ver="v1.4.0"):
+    return cli("job-done", job, "--after-crossing", ver)
+
+
+def test_s7_job_done_no_crossing_not_needed(journal, cli):
+    """Перехода через v1.4.0 в журнале нет — «не нужно», выход 0."""
+    code, out, _ = _done(cli)
+    assert code == 0 and "не нужно" in out
+    _rel(journal, None, "v1.4.0", "2026-12-01 10:00", kind="baseline")
+    _rel(journal, "v1.4.0", "v1.4.1", "2026-12-02 10:00")
+    _rel(journal, "v1.2.0", "v1.3.0", "2026-12-03 10:00")
+    _rel(journal, "v1.3.0", "v1.4.0", "2026-12-04 10:00", ok=False)
+    code, out, _ = _done(cli)
+    assert code == 0 and "не нужно" in out, "baseline, обновление выше X и неудачное — не переход"
+    assert release.job_done_after_crossing(journal, "rescore_all", "v1.4.0") == ("not_needed", None)
+
+
+def test_s7_job_done_crossing_without_run_needed(journal, cli):
+    """v1.3.0 → v1.4.0 без прогона — нужно, выход 6."""
+    _rel(journal, "v1.3.0", "v1.4.0", "2026-12-04 10:00")
+    code, out, _ = _done(cli)
+    assert code == 6 and "нужно" in out and "не нужно" not in out
+
+
+def test_s3_job_done_ok_run_after_crossing(journal, cli):
+    """Удачный rescore_all после перехода — выход 0 и дата прогона."""
+    _rel(journal, "v1.3.0", "v1.4.1", "2026-12-04 10:00")
+    _run(journal, "rescore_all", "2026-12-04 11:00")
+    code, out, _ = _done(cli)
+    assert code == 0 and "04.12.2026" in out and "не нужно" not in out
+    status, at = release.job_done_after_crossing(journal, "rescore_all", "v1.4.0")
+    assert status == "done" and at is not None
+
+
+def test_s7_job_done_run_before_crossing_or_failed_needed(journal, cli):
+    """Прогон до перехода, неудачный или другой задачи — не в счёт, выход 6."""
+    _run(journal, "rescore_all", "2026-12-04 09:00")
+    _rel(journal, "v1.3.0", "v1.4.0", "2026-12-04 10:00")
+    assert _done(cli)[0] == 6
+    _run(journal, "rescore_all", "2026-12-04 11:00", ok=False)
+    _run(journal, "score", "2026-12-04 12:00")
+    assert _done(cli)[0] == 6
+    db.run(journal, "INSERT INTO ops.job_run (job, started_at) VALUES ('rescore_all', '2026-12-04 13:00')")
+    assert _done(cli)[0] == 6, "незавершённый прогон — не сделано"
+
+
+def test_s7_job_done_rollback_and_return_needed_again(journal, cli):
+    """Откат на v1.3.0 и возврат — новый переход, снова 6 (раздел 9.7)."""
+    _rel(journal, "v1.3.0", "v1.4.0", "2026-12-04 10:00")
+    _run(journal, "rescore_all", "2026-12-04 11:00")
+    assert _done(cli)[0] == 0
+    _rel(journal, "v1.4.0", "v1.3.0", "2026-12-05 10:00", kind="rollback")
+    _rel(journal, "v1.3.0", "v1.4.0", "2026-12-06 10:00")
+    assert _done(cli)[0] == 6
+    _run(journal, "rescore_all", "2026-12-06 11:00")
+    assert _done(cli)[0] == 0
+
+
+def test_s7_job_done_versions_compared_as_numbers(journal, cli):
+    """v1.10.0 ≥ v1.4.0, v1.9.0 < v1.10.0: сравнение чисел, а не строк; from_version пустой — переход."""
+    _rel(journal, "v1.9.0", "v1.10.0", "2026-12-04 10:00")
+    assert _done(cli)[0] == 0, "v1.9.0 → v1.10.0 не пересекает v1.4.0"
+    _rel(journal, "v1.3.0", "v1.10.0", "2026-12-05 10:00")
+    assert _done(cli)[0] == 6
+    db.run(journal, "DELETE FROM ops.release")
+    _rel(journal, None, "v1.10.0", "2026-12-05 10:00")
+    assert _done(cli)[0] == 6
+    db.run(journal, "DELETE FROM ops.release")
+    _rel(journal, "v1.3.9", "v1.4.0", "2026-12-05 10:00")
+    assert _done(cli, ver="v1.10.0")[0] == 0, "v1.4.0 < v1.10.0 — перехода через v1.10.0 нет"
+
+
+def test_s7_job_done_bad_version_argument(cli):
+    with pytest.raises(SystemExit) as e:
+        _done(cli, ver="1.4")
+    assert e.value.code == 2
+
+
+def test_s7_job_done_database_unreachable(monkeypatch, capsys):
+    """База недоступна — выход 1, «rescore_all» не запускается (решает upgrade.sh)."""
+    import psycopg
+
+    @contextmanager
+    def broken():
+        raise psycopg.OperationalError("connection refused")
+        yield
+
+    monkeypatch.setattr(db, "tx", broken)
+    assert hr_cli.main(["job-done", "rescore_all", "--after-crossing", "v1.4.0"]) == 1
+    assert "база недоступна" in capsys.readouterr().err
 
 
 def test_version_code_without_version_file(tmp_path):
