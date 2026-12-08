@@ -168,6 +168,7 @@ head_ver() { git describe --tags --exact-match HEAD 2>/dev/null || true; }
 # --- Таблица шагов: шаг|с версии|раздел ОБНОВЛЕНИЕ_портала.md|что. Шаг нужен, если LATEST ≥ «с версии».
 # Новый выпуск с «Ручными шагами» в CHANGELOG.md — строка здесь с проверкой «уже сделано» по факту
 # или пометка «# руками vX.Y.Z: <почему>» (замок-тест).
+# руками v1.3.0: проверка «Воронки» и «Отчёта» (8.2), мануалы
 STEPS=(
   "tei|v1.2.0|7.1|служба bge-m3 (поиск по смыслу)"
   "env|v1.1.0|7.3|строки server/.env"
@@ -465,7 +466,10 @@ do_update() {
     return
   fi
   if ! grep -q 'уже установлена' "$UPDATE_OUT"; then
-    DONE+=("код и база: $CUR → $LATEST (update.sh)"); return
+    if [ "$CUR" = "$LATEST" ]; then DONE+=("код и база: установка $LATEST доведена (update.sh)")
+    else DONE+=("код и база: $CUR → $LATEST (update.sh)")
+    fi
+    return
   fi
   # версия уже стояла: портал перечитывает .env только при запуске
   if [ -z "$ENV_CHANGED" ]; then ALREADY+=("код и база: $LATEST уже установлена"); return; fi
@@ -568,7 +572,8 @@ do_rescore_all() {
     left 9.4 "переоценка базы: код не на $LATEST — не проверить, сделана ли; повторите upgrade.sh"; return
   fi
   echo "Переоценка базы (rescore_all): от нескольких минут до получаса…"
-  out="$( (trap '' HUP; hr run rescore_all) 2>&1 )" || rc=$?
+  # HUP игнорирует уже сама подстановка: иначе обрыв SSH убивал её (выход 129), а переоценка шла дальше
+  out="$(trap '' HUP; hr run rescore_all 2>&1)" || rc=$?
   printf '%s\n' "$out"
   if [ "$rc" = 0 ]; then
     DONE+=("переоценка базы (rescore_all):$(sed -n '2s/^[[:space:]]*/ /p' <<<"$out")")

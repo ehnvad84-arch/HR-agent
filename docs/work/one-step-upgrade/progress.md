@@ -7,15 +7,16 @@
 <!-- Перезаписывается в конце каждой сессии и итерации. Здесь всё, что нужно следующей сессии с чистым контекстом. -->
 
 - Этап: 2 — разработка (Гейт 1 пройден 2026-12-08: выбор человека «один скрипт», работа автономно до выпуска v1.4.1; plan-reviewer — approve, 16 замечаний внесены)
-- Последнее сделанное: T6 — проверки после шагов (`check_version`, `check_hh`, `check_vectors`, `check_model`,
-  `check_timers`; при `FAILED` не идут), журнал установки `hr job-record upgrade --stats` (`--failed` при `FAILED`),
-  итог шагов — `STEP_RES[шаг]` = done/already/manual/failed, постоянная строка `ALWAYS` в конце «осталось руками»
-  (выход 3 не даёт), строка «образ bge-m3: …@digest, веса, trivy» в отчёте
-- Следующий шаг: T7 — сквозные: настоящий `update.sh` в тегах v1.3.0 → v1.4.1, повтор, SIGHUP во время
-  `rescore_all`, убитый `update.sh`, замок `STEPS` против «Ручных шагов» `CHANGELOG.md`. Подмена hr.cli в
-  фикстуре теперь отвечает и на `version` (`VERSION` из `../VERSION`, `PENDING`), `hh-selftest` (`HH_CLOSED`,
-  `HH_FAIL`), подменённый `systemctl list-timers` — включённые + `LISTED` (умолчание `ruware-hh-daily.timer`),
-  `curl …/models` — `LLM_MODELS`/`LLM_DOWN`, stdin curl — в `$CALLS.curlcfg`
+- Последнее сделанное: T7 — сквозные в `test_upgrade.py`: фикстура `up_real` (настоящий `update.sh` в тегах,
+  портал — `START_CMD` пишет версию в файл по `CHECK_URL` file://), v1.3.0 → v1.4.1 и повтор без изменений, SIGHUP во
+  время `rescore_all`, SIGKILL во время миграции `update.sh` и повтор, замок `STEPS` против «Ручных шагов»
+  `CHANGELOG.md`. Исправлено в `upgrade.sh`: HUP убивал подстановку `$(…)` у `rescore_all` (выход 129 — «не прошла»,
+  хотя переоценка доходила), доведённая установка — «установка vX доведена», а не «vX → vX»; пометка
+  `# руками v1.3.0: …` уже стоит (нужна замку)
+- Следующий шаг: T8 — документы и выпуск: `ОБНОВЛЕНИЕ_портала.md` (новый первый раздел), `CHANGELOG.md` v1.4.1,
+  пометка `# руками v1.4.1: первый запуск строкой из тега` в `upgrade.sh` (замок-тест
+  `test_s3_lock_steps_cover_changelog_manual_steps` станет её требовать, как только v1.4.1 с «Ручными шагами»
+  появится в `CHANGELOG.md`), `release.sh v1.4.1 --dry-run`
 - Устройство `upgrade.sh` для следующих задач: действия шагов — `do_step` (`case` по имени шага); строка `STEPS` — `шаг|с версии|раздел|что`; проверка «уже сделано» —
   `status_<шаг>` (таймеры — `status_timer <job>`, юниты в `TIMER_UNIT`), ставит `ST` = done/need/manual/after и
   `ST_NOTE`; статус проверяется заново прямо перед шагом; отчёт — массивы `DONE`/`ALREADY`/`CHECKED`/`MANUAL`
@@ -142,3 +143,23 @@
   failed, 72 passed. Доказательство: `pytest tests/test_upgrade.py tests/test_update.py` — 112 passed; полный
   `pytest` — 1084 passed in 292.93s; JS — pass 539, fail 0; `ruff check .` — All checks passed!; `bash -n
   scripts/upgrade.sh` — ок
+- 2026-12-08 · T7 · `server/tests/test_upgrade.py`: фикстура разделена — `_install(tmp_path, real_update)`, `up` и
+  `up_real` (настоящий `update.sh` в тегах, venv с `.ruware-requirements`, `CHECK_URL` file://, `START_WAIT_S=0`);
+  подмена hr.cli: `migrate` (`MIGRATE_SLEEP`), `run` (`RUN_SLEEP`, отметка `$CALLS.ran`). 4 теста:
+  `test_s3_real_update_from_v130_all_steps_then_rerun_nothing` (pty, ответы .env; выход 0, все шаги в «сделано»,
+  `release-record --kind update --from v1.3.0`; второй прогон — выход 0, `_changes` пуст, нет stop/start/migrate,
+  все `STEPS` в «уже сделано», .env, update.conf и юниты байт в байт), `test_s10_hangup_during_rescore_all_…` (pty,
+  мастер закрыт, SIGHUP группе во время `hr.cli run rescore_all`), `test_s10_killed_during_update_sh_rerun_finishes`
+  (SIGKILL группе на миграции: код на v1.4.1, отметка `.releases/updating`, портал остановлен; повтор — «доведено»,
+  `--from v1.3.0`, отметки нет, start один), `test_s3_lock_steps_cover_changelog_manual_steps`. `server/scripts/
+  upgrade.sh`: у `rescore_all` `trap '' HUP` — первой командой самой подстановки; `do_update` при `CUR` = `LATEST` —
+  «код и база: установка vX доведена»; пометка `# руками v1.3.0: проверка «Воронки» и «Отчёта» (8.2), мануалы` ·
+  коммит «T7: …» · отклонения/допущения: пометка `# руками v1.3.0` по плану — в T8, поставлена здесь: без неё замок
+  T7 красный, а критерий T7 — полный pytest зелёный; `# руками v1.4.1` оставлена T8 (v1.4.1 в `CHANGELOG.md` ещё нет);
+  «Ручные шаги» из одного «Нет.»/«—» замок считает пустыми; повтор после SIGHUP: первый прогон сам доводит
+  переоценку до конца (выход 0), повтор — «уже сделано». Красное: `pytest tests/test_upgrade.py -k "real_update or
+  hangup_during_rescore or killed_during or lock_steps"` — 3 failed, 1 passed (SIGHUP: выход 3, «руками 9.4:
+  переоценка базы не прошла (выход 129)» при дошедшей переоценке; убитый: «код и база: v1.4.1 → v1.4.1»; замок:
+  «v1.3.0: «Ручные шаги» в CHANGELOG.md, а в upgrade.sh нет шага или пометки»; сквозной с настоящим update.sh зелёный
+  сразу). Доказательство: `pytest tests/test_upgrade.py tests/test_update.py` — 116 passed; полный `pytest` — 1088
+  passed in 284.50s; JS — pass 539, fail 0; `ruff check .` — All checks passed!; `bash -n scripts/upgrade.sh` — ок

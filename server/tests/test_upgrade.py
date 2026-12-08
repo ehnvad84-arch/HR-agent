@@ -1,9 +1,10 @@
 """one-step-upgrade S1, S2, S4–S7, S9, S10: scripts/upgrade.sh на временном репозитории с тегами v1.0.0…v1.4.1.
 
 Система не меняется: docker, systemctl, curl (кроме file://), trivy, tmux, ss и sudo — подменённые первыми в PATH,
-HOME — временный; hr.cli — подменённый python; update.sh в тегах — заглушка с заданным выходом. Каждый вызов
-подмены пишется в журнал calls.log."""
+HOME — временный; hr.cli — подменённый python; update.sh в тегах — заглушка с заданным выходом, в сквозных тестах
+(фикстура up_real) — настоящий. Каждый вызов подмены пишется в журнал calls.log."""
 import fcntl
+import hashlib
 import json
 import os
 import pty
@@ -51,7 +52,12 @@ echo "hr.cli $*" >> "$CALLS"
 case "$1" in
   job-done) exit "${JOB_DONE_RC:-6}" ;;
   run) [ -z "${RUN_BUSY:-}" ] || { echo "$2: ошибка — уже идёт"; exit 1; }
-       echo "$2: готово"; echo "  просмотрено 5, новых 0, изменилось 2" ;;
+       [ -z "${RUN_SLEEP:-}" ] || sleep "$RUN_SLEEP"
+       echo "$2: готово"; echo "  просмотрено 5, новых 0, изменилось 2"; echo "$2" >> "$CALLS.ran" ;;
+  # для настоящего update.sh: миграции (MIGRATE_SLEEP — долгая, чтобы прервать)
+  migrate) [ "${2:-}" = --pending ] && exit 0
+           [ -z "${MIGRATE_SLEEP:-}" ] || sleep "$MIGRATE_SLEEP"
+           echo "применено: ничего, база актуальна" ;;
   version) echo "версия кода: $(cat ../VERSION) от 01.12.2026"; echo "миграций применено: 14"
            [ -z "${PENDING:-}" ] || { echo "не применены: 015_x.sql"; exit 3; }; echo "неприменённых нет" ;;
   hh-selftest) [ -z "${HH_FAIL:-}" ] || { echo "hh-selftest: токен hh не действует"; exit 1; }
@@ -140,13 +146,24 @@ def _release(src, tag):
 
 @pytest.fixture
 def up(tmp_path):
+    return _install(tmp_path)
+
+
+@pytest.fixture
+def up_real(tmp_path):
+    """Сквозные: в тегах — настоящий update.sh; портал — START_CMD пишет версию в файл, который читает CHECK_URL."""
+    return _install(tmp_path, real_update=True)
+
+
+def _install(tmp_path, real_update=False):
     src = tmp_path / "src"
     _git(tmp_path, "init", "-q", "-b", "main", str(src))
     _write(src / ".gitignore", ".venv\n.venvs/\n.releases/\nupdate.conf\n.env\n")
     _write(src / "server/requirements.txt", "fastapi==1\n")
     _release(src, "v1.0.0")
     for tag in TAGS:
-        _write(src / "server/scripts/update.sh", UPDATE_STUB + f"# {tag}\n", 0o755)
+        update = (SCRIPTS / "update.sh").read_text(encoding="utf-8") if real_update else UPDATE_STUB
+        _write(src / "server/scripts/update.sh", update + f"# {tag}\n", 0o755)
         if tag == "v1.4.1":
             shutil.copy(SCRIPTS / "upgrade.sh", src / "server/scripts/upgrade.sh")
             _write(src / ".env.example", ENV_EXAMPLE)
@@ -158,16 +175,28 @@ def up(tmp_path):
     _git(tmp_path, "clone", "-q", str(origin), str(root))
     _git(root, "checkout", "-q", "--detach", "v1.3.0")
     calls = tmp_path / "calls.log"
+    req = hashlib.sha256(b"fastapi==1\n").hexdigest()
     for tag in ("v1.3.0", "v1.4.1"):
         _write(root / "server/.venvs" / tag / "bin/python", FAKE_PY, 0o755)
+        # venv версии готов: update.sh не ставит его заново (PyPI в тестах не нужен)
+        _write(root / "server/.venvs" / tag / ".ruware-requirements", req + "\n")
     (root / "server/.venv").symlink_to(".venvs/v1.3.0")
     _write(root / "server/.env", ENV_OLD, 0o600)
     backup = tmp_path / "backup"
+    www = tmp_path / "www/api"
+    portal = ""
+    if real_update:  # портал «запущен» — файл версии по CHECK_URL (file:// — к настоящему curl)
+        www.mkdir(parents=True)
+        _write(tmp_path / "start.sh", f"""echo start >> {calls}
+printf '{{"version": "%s", "date": null}}' "$(git -C {root} describe --tags --exact-match HEAD)" > {www}/version
+""")
+        portal = f'CHECK_URL="file://{www}/version"\nSTART_WAIT_S=0\nJOB_WAIT_MIN=0\nJOB_POLL_S=0\n'
+    start = f"bash {tmp_path / 'start.sh'}" if real_update else f"echo start >> {calls}"
     conf = _write(root / "server/update.conf", f"""TIMERS="ruware-hh-daily.timer"
 STOP_CMD="echo stop >> {calls}"
-START_CMD="echo start >> {calls}"
+START_CMD="{start}"
 BACKUP_DIR="{backup}"
-""", 0o600)
+{portal}""", 0o600)
     fake = tmp_path / "fakebin"
     real_curl = shutil.which("curl")
     for name, body in FAKES.items():
@@ -1141,3 +1170,154 @@ def test_s6_update_fails_no_checks_job_record_failed(up):
     calls = _calls(up)
     assert "hr.cli hh-selftest" not in calls and "list-timers" not in calls
     assert "hr.cli job-record upgrade --failed" in calls
+
+
+# --- T7, S3, S6, S10: сквозные — настоящий update.sh в тегах, повтор, обрыв SSH, убитый процесс; замок STEPS
+REAL_DONE = {"JOB_DONE_RC": "0", "TEI_UP": "1"}
+
+
+def _git_clean(up):
+    return subprocess.run(["git", "status", "--porcelain"], cwd=up.root, capture_output=True, text=True).stdout
+
+
+def _wait_for(cond, what, timeout=30):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"не дождались: {what}")
+
+
+def test_s3_real_update_from_v130_all_steps_then_rerun_nothing(up_real):
+    """Настоящий update.sh v1.3.0 → v1.4.1: все шаги, выход 0; второй прогон — всё «уже сделано», изменений нет."""
+    up = up_real
+    _sample(up)
+    code, out = _pty(up, ["--yes"], [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", "ollama"), ("LLM_MODEL [", ""),
+                                     ("EMBED_BASE_URL [", ""), ("EMBED_MODEL [", "")],
+                     DOCKER_OK="1", JOB_DONE_RC="6")
+    assert code == 0, out
+    assert up.head() == "v1.4.1"
+    assert os.readlink(up.root / "server/.venv") == ".venvs/v1.4.1"
+    assert not (up.root / ".releases/updating").exists() and not (up.root / ".releases/v1.4.1").exists()
+    assert _git_clean(up) == ""
+    calls = _calls(up)
+    assert "hr.cli release-record --kind update --from v1.3.0 --to v1.4.1" in calls, "настоящий update.sh"
+    assert calls.splitlines().count("stop") == 1 and calls.splitlines().count("start") == 1
+    assert "Обновление прошло: v1.3.0 → v1.4.1" in out
+    done = _report(up).split("уже сделано:")[0]
+    for what in ("служба bge-m3", "строки server/.env: дописаны LLM_BASE_URL LLM_API_KEY LLM_MODEL EMBED_BASE_URL "
+                 "EMBED_MODEL", "код и база: v1.3.0 → v1.4.1", "ruware-reembed-night.timer): включён",
+                 "ruware-hh-responses.timer): включён", f"в TIMERS дописаны {BOTH_TIMERS}", "переоценка базы"):
+        assert what in done, what
+    assert (up.calls.parent / "calls.log.ran").read_text(encoding="utf-8") == "rescore_all\n"
+    env_after, conf_after = _env(up), up.conf.read_text(encoding="utf-8")
+    units = {p.name: p.read_text(encoding="utf-8") for p in _units(up).iterdir()}
+
+    up.calls.unlink()
+    code, out = up("--yes", JOB_DONE_RC="0")
+    assert code == 0, out
+    assert "Установлена последняя версия v1.4.1" in out
+    calls = _calls(up)
+    assert _changes(up) == [], calls
+    assert "stop" not in calls.splitlines() and "start" not in calls.splitlines()
+    assert "== update.sh" not in out and "hr.cli migrate" not in calls
+    report = _report(up)
+    assert report.split("\nсделано:\n")[1].split("\nуже сделано:")[0].strip() == "—"
+    already = report.split("уже сделано:")[1].split("проверено:")[0]
+    for _, _, _, what in (s.split("|") for s in _const_steps()):
+        assert what in already, what
+    assert _env(up) == env_after and up.conf.read_text(encoding="utf-8") == conf_after
+    assert {p.name: p.read_text(encoding="utf-8") for p in _units(up).iterdir()} == units
+
+
+def _const_steps():
+    block = re.search(r"^STEPS=\(\n(.*?)^\)", UPGRADE_SH, re.S | re.M).group(1)
+    return re.findall(r'^\s*"([^"]+)"', block, re.M)
+
+
+def test_s10_hangup_during_rescore_all_goes_to_log_and_rerun_finishes(up):
+    """Обрыв SSH (SIGHUP группе, терминала нет) во время rescore_all: переоценка доводится, вывод — в upgrade.log."""
+    _at_latest(up)
+    _timers_full(up)
+    master, slave = pty.openpty()
+    p = subprocess.Popen(["bash", str(SCRIPTS / "upgrade.sh"), "--yes"], cwd=up.root,
+                         env=up.env_of({**ALL_DONE, "JOB_DONE_RC": "6", "RUN_SLEEP": "2", "TMUX": "уже внутри"}),
+                         stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+    os.close(slave)
+    fcntl.fcntl(master, fcntl.F_SETFL, fcntl.fcntl(master, fcntl.F_GETFL) | os.O_NONBLOCK)
+
+    def running():
+        try:
+            os.read(master, 65536)
+        except OSError:
+            pass
+        return "hr.cli run rescore_all" in _calls(up)
+
+    _wait_for(running, "hr.cli run rescore_all")
+    os.close(master)
+    os.killpg(p.pid, signal.SIGHUP)
+    assert p.wait(timeout=60) == 0
+    assert (up.calls.parent / "calls.log.ran").read_text(encoding="utf-8") == "rescore_all\n", "переоценка доведена"
+    log = (up.backup / "upgrade.log").read_text(encoding="utf-8")
+    assert "обрыв SSH" in log
+    assert "rescore_all: готово" in log and "отчёт:" in log, log
+    assert "переоценка базы (rescore_all): просмотрено 5" in _report(up).split("уже сделано:")[0]
+
+    code, out = up("--yes", **ALL_DONE)
+    assert code == 0, out
+    assert _calls(up).count("hr.cli run rescore_all") == 1
+    assert "переоценка базы" in _report(up).split("уже сделано:")[1].split("проверено:")[0]
+
+
+def test_s10_killed_during_update_sh_rerun_finishes(up_real):
+    """Процесс убит во время миграции update.sh: код уже на цели, отметка .releases/updating — повтор доводит."""
+    up = up_real
+    _sample(up)
+    (up.root / "server/.env").write_text(ENV_FULL, encoding="utf-8")
+    p = subprocess.Popen(["bash", str(SCRIPTS / "upgrade.sh"), "--yes"], cwd=up.root,
+                         env=up.env_of({"TEI_UP": "1", "MIGRATE_SLEEP": "30"}), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    _wait_for(lambda: "hr.cli migrate\n" in _calls(up), "миграция update.sh")
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait(timeout=30)
+    assert up.head() == "v1.4.1" and (up.root / ".releases/updating").exists()
+    assert "start" not in _calls(up).splitlines(), "портал остановлен, запуск не дошёл"
+
+    code, out = up("--yes", TEI_UP="1", JOB_DONE_RC="6")
+    assert code == 0, out
+    assert "доведено" in out
+    assert os.readlink(up.root / "server/.venv") == ".venvs/v1.4.1"
+    assert not (up.root / ".releases/updating").exists()
+    calls = _calls(up)
+    assert "hr.cli release-record --kind update --from v1.3.0 --to v1.4.1" in calls
+    assert calls.splitlines()[-1] != "stop" and calls.splitlines().count("start") == 1
+    assert calls.count("hr.cli run rescore_all") == 1
+    done = _report(up).split("уже сделано:")[0]
+    assert "код и база: установка v1.4.1 доведена (update.sh)" in done and "v1.4.1 → v1.4.1" not in done
+    assert "ruware-hh-responses.timer): включён" in done
+
+
+def _changelog_manual():
+    """Версии CHANGELOG.md после v1.1.0 с непустыми «Ручными шагами» (не «Нет.»)."""
+    text = (SCRIPTS.parents[1] / "CHANGELOG.md").read_text(encoding="utf-8")
+    out = []
+    for m in re.finditer(r"^## (v\d+\.\d+\.\d+) — .*?(?=^## |\Z)", text, re.S | re.M):
+        ver = m.group(1)
+        if tuple(map(int, ver[1:].split("."))) <= (1, 1, 0):
+            continue
+        steps = re.search(r"^### Ручные шаги\n(.*?)(?=^### |\Z)", m.group(0), re.S | re.M)
+        body = steps.group(1).strip() if steps else ""
+        if body and body.rstrip(".").lower() not in ("нет", "—"):
+            out.append(ver)
+    return out
+
+
+def test_s3_lock_steps_cover_changelog_manual_steps():
+    """Замок: у каждой версии после v1.1.0 с «Ручными шагами» — строка STEPS «с версии» или «# руками vX.Y.Z: …»."""
+    versions = _changelog_manual()
+    assert {"v1.2.0", "v1.3.0", "v1.4.0"} <= set(versions), versions
+    froms = {s.split("|")[1] for s in _const_steps()}
+    for ver in versions:
+        marked = re.search(rf"^# руками {re.escape(ver)}: \S", UPGRADE_SH, re.M)
+        assert ver in froms or marked, f"{ver}: «Ручные шаги» в CHANGELOG.md, а в upgrade.sh нет шага или пометки"
