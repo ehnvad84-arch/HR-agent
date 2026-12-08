@@ -1052,6 +1052,20 @@ def test_s7_units_dir_not_writable_manual_report_written(up):
     assert sorted(p.name for p in _units(up).iterdir()) == ["ruware-hh-daily.service"]
 
 
+def test_s7_timers_single_quoted_stays_single_quoted(up, tmp_path):
+    """m2: TIMERS='…' дописывается в одинарных кавычках — $(…) в значении не исполняется при . update.conf."""
+    _at_latest(up)
+    pwned = tmp_path / "pwned"
+    value = f"ruware-hh-daily.timer $(touch {pwned})"
+    conf = up.conf.read_text(encoding="utf-8").replace('TIMERS="ruware-hh-daily.timer"', f"TIMERS='{value}'")
+    up.conf.write_text(conf, encoding="utf-8")
+    code, out = up("--yes", TEI_UP="1", ENABLED=BOTH_TIMERS, JOB_DONE_RC="0")
+    assert f"TIMERS='{value} {BOTH_TIMERS}'" in up.conf.read_text(encoding="utf-8").splitlines(), out
+    assert not pwned.exists()
+    got = subprocess.run(["bash", "-c", f'. "{up.conf}"; printf %s "$TIMERS"'], capture_output=True, text=True)
+    assert got.stdout == f"{value} {BOTH_TIMERS}" and not pwned.exists()
+
+
 def test_s7_no_timers_line_manual(up):
     _sample(up)
     conf = up.conf.read_text(encoding="utf-8").replace('TIMERS="ruware-hh-daily.timer"\n', "")

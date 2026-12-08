@@ -601,7 +601,9 @@ conf_add_timers() {  # $@ — юниты; 0 — дописаны
   [ "$(grep -c '^[[:space:]]*TIMERS=' "$CONF")" = 1 ] || return 1
   tmp="$(mktemp "$ROOT/server/.update.conf.XXXXXX")"
   while IFS= read -r line || [ -n "$line" ]; do
-    if [[ "$line" =~ $re_dq ]] || [[ "$line" =~ $re_sq ]] || [[ "$line" =~ $re_w ]]; then
+    if [[ "$line" =~ $re_sq ]]; then  # '…' — снова в одинарных: $ и ` внутри не должны раскрыться при . update.conf
+      line="${BASH_REMATCH[1]}$q${BASH_REMATCH[2]:+${BASH_REMATCH[2]} }$*$q${BASH_REMATCH[3]}"
+    elif [[ "$line" =~ $re_dq ]] || [[ "$line" =~ $re_w ]]; then
       line="${BASH_REMATCH[1]}\"${BASH_REMATCH[2]:+${BASH_REMATCH[2]} }$*\"${BASH_REMATCH[3]}"
     elif [[ "$line" =~ ^[[:space:]]*TIMERS= ]]; then
       rm -f "$tmp"; return 1
