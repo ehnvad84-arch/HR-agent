@@ -368,6 +368,33 @@ def test_s9_github_unavailable(up):
     _unchanged(up)
 
 
+def test_s9_tag_rewritten_on_github(up):
+    """m7: тег на GitHub переписан — git fetch отказывает (would clobber), в сообщении «тег переписан»."""
+    _write(up.src / "server/x.txt", "другое\n")
+    _git(up.src, "add", "-A")
+    _git(up.src, "commit", "-qm", "переписанный")
+    _git(up.src, "tag", "-f", "v1.4.1")
+    _git(up.origin, "fetch", "-q", "--force", str(up.src), "refs/tags/*:refs/tags/*")
+    code, out = up("--yes")
+    assert code == 1, out
+    assert "нет доступа к GitHub или тег переписан" in out and "2.1" in out
+    _unchanged(up)
+
+
+def test_first_run_line_uses_mktemp():
+    """m4: строка первого запуска — во временный файл mktemp, не в общее имя /tmp/ruware-upgrade.sh."""
+    root = SCRIPTS.parents[1]
+    manual = (root / "ОБНОВЛЕНИЕ_портала.md").read_text(encoding="utf-8")
+    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    v141 = changelog.split("## v1.4.1", 1)[1].split("\n## v", 1)[0]
+    s02 = manual.split("### 0.2.", 1)[1].split("### 0.3.", 1)[0]
+    line = ('f=$(mktemp) && git fetch --tags origin && git show v1.4.1:server/scripts/upgrade.sh > "$f" '
+            '&& bash "$f"')
+    for text in (s02, v141, UPGRADE_SH):
+        assert "/tmp/ruware-upgrade.sh" not in text
+    assert line in s02 and line in v141
+
+
 @pytest.mark.parametrize("what", ["root", "server", "env", "backup"])
 def test_s9_no_write_access_refused_before_changes(up, what):
     """server/ закрыт, а файл .env открыт (m1): временные файлы шагов .env и update.conf — в server/."""

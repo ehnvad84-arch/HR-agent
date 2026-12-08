@@ -4,8 +4,8 @@
 #   bash server/scripts/upgrade.sh          # покажет план и спросит подтверждение
 #   bash server/scripts/upgrade.sh --yes    # без подтверждения (недостающие значения .env всё равно спросит)
 # Первый раз (установка до v1.4.1, файла в каталоге нет) — из тега, как раздел 2.7 ОБНОВЛЕНИЕ_портала.md:
-#   git fetch --tags origin && git show v1.4.1:server/scripts/upgrade.sh > /tmp/ruware-upgrade.sh \
-#     && bash /tmp/ruware-upgrade.sh
+#   f=$(mktemp) && git fetch --tags origin && git show v1.4.1:server/scripts/upgrade.sh > "$f" && bash "$f"
+# (временный файл — mktemp: общее имя в /tmp другой пользователь сервера мог бы подменить)
 # Порядок: ключи → корень и update.conf → запись → fetch, LATEST и CUR → повтор из тега LATEST → tmux → замок →
 # план → шаги STEPS (сделанные по факту пропускаются) → отчёт в BACKUP_DIR.
 # Код обновляет update.sh цели (AD-8), здесь — шаги до и после него. sudo не вызывается никогда.
@@ -98,7 +98,8 @@ for p in "$ROOT" "$ROOT/server" "$(dirname "$ENV_FILE")" "$ENV_FILE" "$BACKUP_DI
 done
 
 # Версии: последняя на GitHub и текущая
-git fetch -q --tags origin 8>&- || refuse "нет доступа к GitHub: сеть или ключ, раздел 2.1 ОБНОВЛЕНИЕ_портала.md"
+git fetch -q --tags origin 8>&- || refuse "нет доступа к GitHub или тег переписан: сеть или ключ — раздел 2.1" \
+  "ОБНОВЛЕНИЕ_портала.md; тег переписан (would clobber в git fetch) — сообщите разработчику"
 LATEST="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
 [ -n "$LATEST" ] || refuse "в репозитории нет версий vX.Y.Z"
 

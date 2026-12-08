@@ -39,7 +39,7 @@
 ### Ручные шаги
 
 - Первый запуск на установке до v1.4.1 — одной строкой из тега (файла `upgrade.sh` в установке ещё нет):
-  `git fetch --tags origin && git show v1.4.1:server/scripts/upgrade.sh > /tmp/ruware-upgrade.sh && bash /tmp/ruware-upgrade.sh`.
+  `f=$(mktemp) && git fetch --tags origin && git show v1.4.1:server/scripts/upgrade.sh > "$f" && bash "$f"`.
   Дальше — `bash server/scripts/upgrade.sh`, и он сам делает ручные шаги v1.2.0–v1.4.0 разделов 7–9.
 - Что по факту не проверить, отчёт перечисляет постоянной строкой: 7.5, 8.2, 8.4, 9.1, 9.5, 9.6.
 
