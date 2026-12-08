@@ -566,7 +566,26 @@ def rescore_profile(conn_factory: ConnFactory, role_profile_id: int, now: dateti
             break
         stats.skipped += len(obs)
         last = obs[-1]["id"]
+    with conn_factory() as conn:                      # ревью m4: как в rescore_all, по коду этой должности
+        stats.extra = {"dismissed": len(dismiss_no_core(conn, now, pr["code"]))}
     return stats
+
+
+def dismiss_no_core(conn: psycopg.Connection, now: datetime, code: str | None = None) -> list[int]:
+    """hh-integration S10: открытые сигналы, чья должность по действующей версии профиля не засчитана
+    (_no_core), — dismissed от служебного агента. code — только эта должность; None — все. Возвращает id."""
+    from .hh_responses import agent_id  # hh_responses импортирует pipeline — импорт здесь, без цикла
+    return [r["id"] for r in rows(conn, """
+        UPDATE alert a SET state = 'dismissed', decided_at = %s, decided_by = %s
+        FROM role_profile rp
+        WHERE a.state = 'new' AND rp.id = a.role_profile_id AND (%s::text IS NULL OR rp.code = %s)
+          AND EXISTS (
+            SELECT 1 FROM match m JOIN role_profile x ON x.id = m.role_profile_id
+            WHERE m.person_id = a.person_id AND x.code = rp.code AND m.features ? '_no_core'
+              AND x.id IN (SELECT DISTINCT ON (y.code) y.id FROM role_profile y      -- действующие версии
+                           WHERE y.is_active AND y.approved_by IS NOT NULL AND y.approved_at IS NOT NULL
+                           ORDER BY y.code, y.approved_at DESC, y.id DESC))
+        RETURNING a.id""", (now, agent_id(conn), code, code))]
 
 
 def rescore_all(conn_factory: ConnFactory, now: datetime | None = None) -> JobStats:
@@ -587,17 +606,7 @@ def rescore_all(conn_factory: ConnFactory, now: datetime | None = None) -> JobSt
         stats.seen += len(ids)
         last = ids[-1]
     with conn_factory() as conn:
-        from .hh_responses import agent_id  # hh_responses импортирует pipeline — импорт здесь, без цикла
-        dismissed = [r["id"] for r in rows(conn, """
-            UPDATE alert a SET state = 'dismissed', decided_at = %s, decided_by = %s
-            FROM role_profile rp
-            WHERE a.state = 'new' AND rp.id = a.role_profile_id AND EXISTS (
-                SELECT 1 FROM match m JOIN role_profile x ON x.id = m.role_profile_id
-                WHERE m.person_id = a.person_id AND x.code = rp.code AND m.features ? '_no_core'
-                  AND x.id IN (SELECT DISTINCT ON (y.code) y.id FROM role_profile y      -- действующие версии
-                               WHERE y.is_active AND y.approved_by IS NOT NULL AND y.approved_at IS NOT NULL
-                               ORDER BY y.code, y.approved_at DESC, y.id DESC))
-            RETURNING a.id""", (now, agent_id(conn)))]
+        dismissed = dismiss_no_core(conn, now)
         prm = params(conn)
         run(conn, """INSERT INTO agent_change (kind, before, after, applied_at, note)
                      VALUES ('rescore', NULL, %s, %s, %s)""",

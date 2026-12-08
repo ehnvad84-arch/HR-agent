@@ -141,3 +141,25 @@ def test_s10_rescore_all_shares_locks_with_collection_and_scoring(conn, conn_fac
     assert not res.ok and res.error == "уже идёт"
     assert db.val(conn, "SELECT count(*) FROM agent_change WHERE kind = 'rescore'") == 0
     assert tasks.run("rescore_all", conn_factory, clock=clock).ok
+
+
+def test_s10_rescore_profile_dismisses_signals_without_core(conn, conn_factory, clock):
+    """Ревью m4: обычная переоценка профиля (после правки или утверждения) тоже гасит новые сигналы, чья должность
+    теперь не засчитана (_no_core), — не только разовая rescore_all; сигналы других должностей не трогает."""
+    eng = profile(conn)
+    acc = accountant(conn)
+    pid = ingest(conn, hh_item(), clock).person_id
+    db.run(conn, "DELETE FROM alert")
+    db.run(conn, "UPDATE match SET score = 70, features = '{}' WHERE person_id = %s AND role_profile_id = %s",
+           (pid, acc["id"]))
+    bad = db.val(conn, """INSERT INTO alert (person_id, role_profile_id, reason, headline)
+                          VALUES (%s, %s, 'new_high_score', 'Новый: 70') RETURNING id""", (pid, acc["id"]))
+    good = db.val(conn, """INSERT INTO alert (person_id, role_profile_id, reason, headline)
+                           VALUES (%s, %s, 'new_high_score', 'Новый: 90') RETURNING id""", (pid, eng["id"]))
+    rescore_profile(conn_factory, eng["id"])                 # чужая должность — сигнал бухгалтера ещё не тронут
+    assert db.val(conn, "SELECT state::text FROM alert WHERE id = %s", (bad,)) == "new"
+    stats = rescore_profile(conn_factory, acc["id"])
+    st = {r["id"]: r["state"] for r in db.rows(conn, "SELECT id, state::text AS state FROM alert")}
+    assert st == {bad: "dismissed", good: "new"}
+    assert db.val(conn, "SELECT decided_at FROM alert WHERE id = %s", (bad,)) is not None
+    assert stats.extra["dismissed"] == 1
