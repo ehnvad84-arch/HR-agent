@@ -438,6 +438,41 @@ def test_s1_old_copy_runs_latest_tag_script(up):
     assert "upgrade.sh из тега v1.4.2, повтор=1 --yes" in out
 
 
+def _new_tag_v142(up):
+    """Тег v1.4.2 на GitHub: его upgrade.sh отмечает своё исполнение файлом $CALLS.newtag."""
+    _write(up.src / "server/scripts/upgrade.sh",
+           '#!/usr/bin/env bash\ntouch "$CALLS.newtag"\necho "upgrade.sh из тега v1.4.2"\n', 0o755)
+    _release(up.src, "v1.4.2")
+    _git(up.origin, "fetch", "-q", str(up.src), "refs/tags/*:refs/tags/*")
+    return up.calls.parent / "calls.log.newtag"
+
+
+def test_s1_new_tag_not_executed_before_yes(up):
+    """M2: код нового тега не исполняется до «д»: номер, коммит и дата тега — до вопроса; «н» — выход 0."""
+    marker = _new_tag_v142(up)
+    code, out = up(input="н\n")
+    assert code == 0, out
+    assert not marker.exists(), "код v1.4.2 исполнен до подтверждения"
+    short = subprocess.run(["git", "rev-parse", "--short", "v1.4.2^{commit}"], cwd=up.src, capture_output=True,
+                           text=True).stdout.strip()
+    tag_date = subprocess.run(["git", "for-each-ref", "--format=%(creatordate:short)", "refs/tags/v1.4.2"],
+                              cwd=up.src, capture_output=True, text=True).stdout.strip()
+    assert f"стоит v1.3.0 → последняя v1.4.2 (коммит {short}, тег от {tag_date})" in out
+    assert "[д/Н]" in out and "код из v1.4.2 не запускался" in out
+    _unchanged(up)
+    assert not list(up.root.parent.glob("ruware-upgrade.*")), "временная копия из тега удаляется"
+
+    code, out = up(input="д\n")
+    assert marker.exists() and "upgrade.sh из тега v1.4.2" in out, out
+
+
+def test_s1_same_code_no_question_about_tag(up):
+    """M2: в теге тот же upgrade.sh, что запущен (первый запуск строкой из тега) — вопроса о теге нет."""
+    code, out = up(input="н\n")
+    assert "последняя v1.4.1 (коммит" not in out and "код из v1.4.1" not in out
+    assert code == 1 and "Начать? [д/Н]" in out, out
+
+
 def test_s10_tty_asks_about_tmux(up):
     code, out = _pty(up, [], [("Запустить в tmux", "н"), ("Начать?", "н")])
     assert code == 1, out

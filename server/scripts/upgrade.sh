@@ -101,10 +101,27 @@ git fetch -q --tags origin 8>&- || refuse "нет доступа к GitHub: се
 LATEST="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
 [ -n "$LATEST" ] || refuse "в репозитории нет версий vX.Y.Z"
 
-# Таблица шагов — всегда от последней версии: скрипт исполняется заново из её тега
+# Таблица шагов — всегда от последней версии: скрипт исполняется заново из её тега. Код в теге другой, чем у
+# запущенного, — до исполнения номер, коммит и дата тега и вопрос [д/Н] (с --yes — без вопроса): тег выбирает
+# скрипт, а не человек, и чужой тег не должен исполниться до подтверждения (ревью M2)
+new_tag_ok() {
+  local cur short tdate ans=""
+  cur="$(git describe --tags --exact-match HEAD 2>/dev/null || echo 'не на версии')"
+  short="$(git rev-parse --short "$LATEST^{commit}")"
+  tdate="$(git for-each-ref --format='%(creatordate:short)' "refs/tags/$LATEST")"
+  echo "Обновление: стоит $cur → последняя $LATEST (коммит $short, тег от $tdate)"
+  [ -z "$YES" ] || return 0
+  echo "Дальше работает upgrade.sh из тега $LATEST. Сверьте номер версии с письмом разработчика."
+  printf '%s ' "Запустить upgrade.sh из $LATEST? [д/Н]"
+  read -r ans || ans=""
+  case "$ans" in [дДyY]*) return 0 ;; esac
+  echo "Отменено: код из $LATEST не запускался, ничего не менялось"
+  return 1
+}
 if [ -z "${RUWARE_UPGRADE_REEXEC:-}" ]; then
   self="$(mktemp "${TMPDIR:-/tmp}/ruware-upgrade.XXXXXX")"
   if git show "$LATEST:server/scripts/upgrade.sh" >"$self" 2>/dev/null; then
+    if ! cmp -s "$self" "$SELF_PATH" && ! new_tag_ok; then rm -f "$self"; exit 0; fi
     exec env RUWARE_UPGRADE_REEXEC=1 RUWARE_UPGRADE_SELF="$self" RUWARE_ROOT="$ROOT" bash "$self" "${ARGS[@]}"
   fi
   rm -f "$self"
