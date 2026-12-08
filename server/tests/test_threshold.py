@@ -1,7 +1,7 @@
 """T7: действующая версия профиля, порог наблюдения, заведение карточки (S12, S13, S17)."""
 from datetime import UTC, datetime, timedelta
 
-from factories import hh_item, profile, source, weak_item
+from factories import closed_vacancy, hh_item, profile, source, weak_item
 
 from hr import db
 from hr.normalize import normalize
@@ -82,3 +82,18 @@ def test_s17_profile_without_approved_version_is_not_scored(conn, clock):
 def test_no_profiles_nothing_created(conn, clock):
     r = ingest(conn, hh_item(), clock)
     assert r.person_id is None and r.observation_id
+
+
+def test_s9_paused_role_not_used_for_threshold_but_scores_go_on(conn, clock):
+    """hh-integration S9: должность на паузе не заводит людей; оценки заведённых по ней идут дальше."""
+    eng = profile(conn)
+    known = ingest(conn, hh_item(id="known"), clock).person_id
+    closed_vacancy(conn, eng, keep_sourcing=False)
+    assert current_profiles(conn, collecting=True) == [] and len(current_profiles(conn)) == 1
+    r = ingest(conn, hh_item(id="fresh", last_name="Новиков", first_name="Олег"), clock)
+    assert r.person_id is None, "порог заведения — без должности на паузе"
+    db.run(conn, "DELETE FROM match WHERE person_id = %s", (known,))
+    clock.advance(days=1)
+    assert ingest(conn, hh_item(id="known", salary={"amount": 170000}), clock).person_id == known
+    assert db.val(conn, "SELECT count(*) FROM match WHERE person_id = %s AND role_profile_id = %s",
+                  (known, eng["id"])) == 1, "оценка заведённого по должности на паузе пересчитана"

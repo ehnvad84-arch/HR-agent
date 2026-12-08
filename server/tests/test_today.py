@@ -1,7 +1,7 @@
 """T4 workplace: «Сегодня» — сигналы, подтверждения, зависшие, встречи (S4, S5, S36, S37)."""
 from datetime import timedelta
 
-from factories import hh_item, profile, source
+from factories import closed_vacancy, hh_item, profile, source
 
 from hr import db, stages
 from hr.normalize import normalize
@@ -133,3 +133,18 @@ def test_signal_card_has_resume_summary(conn, clock, api):
     assert s["exp_years"] and s["salary_expect"] == 180000 and s["relocation_ready"] is True
     assert s["employer_current"] and s["skills"][:1] == ["Altium Designer"] and len(s["skills"]) <= 5
     assert "updated_at_src" in s
+
+
+def test_s9_paused_role_signals_hidden(conn, clock, api):
+    """hh-integration S9: сигналы по должности на паузе в «Сегодня» не показываются; новая вакансия — снова видны."""
+    eng = profile(conn)
+    otk = profile(conn, code="otk", title="Инженер ОТК", dept="qc", keywords=["AQL"])
+    a, b = person(conn, clock, rid="p1"), person(conn, clock, rid="p2")
+    db.run(conn, "DELETE FROM alert")
+    alert(conn, a, eng)
+    alert(conn, b, otk)
+    closed_vacancy(conn, eng, keep_sourcing=False)
+    c, _, _ = api()
+    assert [s["person_id"] for s in c.get("/api/today").json()["signals"]] == [b]
+    db.run(conn, "INSERT INTO vacancy (role_profile_id, title) VALUES (%s, 'Снова')", (eng["id"],))
+    assert {s["person_id"] for s in c.get("/api/today").json()["signals"]} == {a, b}

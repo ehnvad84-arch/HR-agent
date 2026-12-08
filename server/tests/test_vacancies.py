@@ -3,9 +3,9 @@ from datetime import UTC, date, datetime, timedelta
 
 import psycopg
 import pytest
-from factories import org, profile, user
+from factories import closed_vacancy, org, profile, user
 
-from hr import db, stages, vacancies
+from hr import db, profiles, stages, vacancies
 
 LONG = ("Позиция закрыта: кандидат из резерва вышел на работу 1 ноября, испытательный срок три месяца. "
         "Профиль подтвердился, по нему стоит продолжать наблюдение: "
@@ -64,7 +64,7 @@ def test_s23_close_requires_200_chars_and_keeps_sourcing(conn, api, prof):
     with pytest.raises(psycopg.errors.CheckViolation):
         with conn.transaction():
             db.run(conn, "UPDATE vacancy SET state = 'closed', close_comment = ' ' WHERE id = %s", (vid,))
-    r = c.post(f"/api/vacancy/{vid}/close", json={"comment": LONG}, headers=h)
+    r = c.post(f"/api/vacancy/{vid}/close", json={"comment": LONG, "keep_sourcing": True}, headers=h)
     assert r.json()["state"] == "closed"
     v = db.one(conn, "SELECT state, keep_sourcing, closed_by, closed_at FROM vacancy WHERE id = %s", (vid,))
     assert v["keep_sourcing"] is True and v["closed_by"] == uid and v["closed_at"]
@@ -75,7 +75,7 @@ def test_s23_close_requires_200_chars_and_keeps_sourcing(conn, api, prof):
 def test_s38_reopen(conn, api, prof):
     c, h, uid = api()
     vid = create(c, h, prof).json()["id"]
-    c.post(f"/api/vacancy/{vid}/close", json={"comment": LONG}, headers=h)
+    c.post(f"/api/vacancy/{vid}/close", json={"comment": LONG, "keep_sourcing": True}, headers=h)
     r = c.post(f"/api/vacancy/{vid}/reopen", json={}, headers=h)
     assert r.json()["state"] == "open"
     assert db.val(conn, "SELECT state FROM vacancy WHERE id = %s", (vid,)) == "open"
@@ -183,7 +183,7 @@ def test_s14_pause_only_open_vacancy(conn, vac):
         vacancies.pause(conn, vid + 999, rec, at(1))
     with pytest.raises(vacancies.Conflict):
         vacancies.resume(conn, vid, rec, at(1))              # не на паузе
-    vacancies.close(conn, vid, LONG, rec, at(1))
+    vacancies.close(conn, vid, LONG, rec, at(1), keep_sourcing=True)
     with pytest.raises(vacancies.Conflict):
         vacancies.pause(conn, vid, rec, at(2))
     with pytest.raises(vacancies.Conflict):
@@ -194,7 +194,7 @@ def test_s14_pause_only_open_vacancy(conn, vac):
 def test_s14_close_ends_pause(conn, vac):
     vid, rec = vac["id"], vac["rec"]
     vacancies.pause(conn, vid, rec, at(2))
-    assert vacancies.close(conn, vid, LONG, rec, at(6)) == "closed"
+    assert vacancies.close(conn, vid, LONG, rec, at(6), keep_sourcing=True) == "closed"
     assert state(conn, vid) == "closed"
     assert pauses(conn, vid) == [{"kind": "pause", "from_date": date(2026, 11, 5), "to_date": date(2026, 11, 9),
                                   "by": rec}]
@@ -202,7 +202,7 @@ def test_s14_close_ends_pause(conn, vac):
 
 def test_s14_reopen_writes_closed_gap(conn, vac):
     vid, rec = vac["id"], vac["rec"]
-    vacancies.close(conn, vid, LONG, rec, at(4))
+    vacancies.close(conn, vid, LONG, rec, at(4), keep_sourcing=True)
     closed_at = db.val(conn, "SELECT closed_at FROM vacancy WHERE id = %s", (vid,))
     assert vacancies.reopen(conn, vid, rec, at(11)) == "open"
     assert pauses(conn, vid) == [{"kind": "closed_gap", "from_date": closed_at, "to_date": date(2026, 11, 14),
@@ -266,3 +266,100 @@ def test_in_work_counts_open_stages_of_pair(conn, prof, boss):
     stages.mark(conn, cid, a, 1, "refused", rec, now, reason="conditions")     # статус — отказ, но в B он на этапе
     got = {v["title"]: v["in_work"] for v in vacancies.listing(conn)["open"]}
     assert got == {"A": 0, "B": 1}
+
+
+# ------------------------------------------------------------------ hh-integration S9: закрытие и наблюдение
+
+def close(c, h, vid, **kw):
+    return c.post(f"/api/vacancy/{vid}/close", json={"comment": "нашли", **kw}, headers=h)
+
+
+def sourcing_changes(conn):
+    return db.rows(conn, """SELECT before, after, applied_by, note FROM agent_change
+                            WHERE kind = 'source' AND after ? 'role_code' ORDER BY id""")
+
+
+def test_s9_last_vacancy_close_requires_keep_sourcing(conn, api, prof):
+    c, h, uid = api()
+    vid = create(c, h, prof).json()["id"]
+    r = close(c, h, vid)
+    assert r.status_code == 422 and "поиск" in r.json()["message"]
+    assert db.val(conn, "SELECT state FROM vacancy WHERE id = %s", (vid,)) == "open"
+    r = close(c, h, vid, keep_sourcing=False)
+    assert r.status_code == 200 and r.json() == {"state": "closed", "sourcing": False}
+    assert db.val(conn, "SELECT keep_sourcing FROM vacancy WHERE id = %s", (vid,)) is False
+    assert profiles.paused_codes(conn) == {prof["code"]}
+    ch = sourcing_changes(conn)
+    assert len(ch) == 1 and ch[0]["applied_by"] == uid
+    assert ch[0]["before"] == {"role_code": prof["code"], "sourcing": True}
+    assert ch[0]["after"] == {"role_code": prof["code"], "sourcing": False, "vacancy_id": vid}
+    assert "остановлен" in ch[0]["note"]
+
+
+def test_s9_keep_sourcing_yes_keeps_role(conn, api, prof):
+    c, h, _ = api()
+    vid = create(c, h, prof).json()["id"]
+    assert close(c, h, vid, keep_sourcing=True).json() == {"state": "closed", "sourcing": True}
+    assert profiles.paused_codes(conn) == set() and sourcing_changes(conn) == []
+
+
+def test_s9_other_open_vacancy_no_question(conn, api, prof):
+    """Есть другая открытая или на паузе вакансия должности — вопрос не задаётся, поиск продолжается."""
+    c, h, uid = api()
+    first = create(c, h, prof).json()["id"]
+    second = create(c, h, prof, title="Вторая").json()["id"]
+    vacancies.pause(conn, second, uid, datetime.now(UTC))
+    assert close(c, h, first).json() == {"state": "closed", "sourcing": True}
+    assert db.val(conn, "SELECT keep_sourcing FROM vacancy WHERE id = %s", (first,)) is True
+    r = close(c, h, second)                               # теперь последняя — без ответа нельзя
+    assert r.status_code == 422
+    assert close(c, h, second, keep_sourcing=False).json() == {"state": "closed", "sourcing": False}
+
+
+def test_s9_new_vacancy_and_reopen_resume_sourcing(conn, api, prof):
+    c, h, uid = api()
+    vid = create(c, h, prof).json()["id"]
+    close(c, h, vid, keep_sourcing=False)
+    r = create(c, h, prof, title="Снова")
+    assert r.json()["sourcing_resumed"] is True and profiles.paused_codes(conn) == set()
+    ch = sourcing_changes(conn)
+    assert len(ch) == 2 and ch[1]["after"] == {"role_code": prof["code"], "sourcing": True,
+                                               "vacancy_id": r.json()["id"]}
+    assert "включён" in ch[1]["note"] and ch[1]["applied_by"] == uid
+    assert create(c, h, prof, title="Третья").json()["sourcing_resumed"] is False
+    assert len(sourcing_changes(conn)) == 2
+    # «Открыть заново» последней закрытой с «нет» тоже включает поиск
+    close(c, h, r.json()["id"], keep_sourcing=True)
+    third = db.val(conn, "SELECT max(id) FROM vacancy")
+    close(c, h, third, keep_sourcing=False)
+    assert profiles.paused_codes(conn) == {prof["code"]}
+    re = c.post(f"/api/vacancy/{vid}/reopen", json={}, headers=h)
+    assert re.json() == {"state": "open", "sourcing_resumed": True}
+    assert profiles.paused_codes(conn) == set() and len(sourcing_changes(conn)) == 4
+
+
+def test_s9_paused_codes_by_last_closed(conn, prof):
+    """Пауза — по последней закрытой вакансии должности; открытая или на паузе любой версии профиля снимает её."""
+    assert profiles.paused_codes(conn) == set()
+    closed_vacancy(conn, prof, keep_sourcing=False, closed_at=date(2026, 11, 1))
+    assert profiles.paused_codes(conn) == {prof["code"]}
+    later = closed_vacancy(conn, prof, keep_sourcing=True, closed_at=date(2026, 11, 20))
+    assert profiles.paused_codes(conn) == set()
+    db.run(conn, "UPDATE vacancy SET keep_sourcing = false WHERE id = %s", (later,))
+    info = profiles.paused(conn)[prof["code"]]
+    assert info == {"vacancy_id": later, "title": "Закрытая вакансия", "closed_at": date(2026, 11, 20)}
+    v2 = profile(conn, version="1.1")                    # новая версия того же кода
+    db.run(conn, "INSERT INTO vacancy (role_profile_id, title, state) VALUES (%s, 'В работе', 'on_hold')",
+           (v2["id"],))
+    assert profiles.paused_codes(conn) == set()
+
+
+def test_s9_listing_flags(conn, api, prof):
+    """Чип «поиск остановлен» — на карточке закрытой вакансии и в «Базе должностей»."""
+    c, h, _ = api()
+    vid = create(c, h, prof).json()["id"]
+    close(c, h, vid, keep_sourcing=False)
+    closed = c.get("/api/vacancies").json()["closed"][0]
+    assert closed["keep_sourcing"] is False and closed["sourcing_paused"] is True
+    row = next(p for p in c.get("/api/profiles").json()["items"] if p["code"] == prof["code"])
+    assert row["sourcing_paused"]["vacancy_id"] == vid and row["sourcing_paused"]["title"] == prof["title"]

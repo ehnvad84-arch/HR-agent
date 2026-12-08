@@ -113,7 +113,8 @@ def collect_hh(conn_factory: ConnFactory, *, http: httpx.Client | None = None, c
         src = one(conn, "SELECT * FROM source WHERE code = 'hh'")
         if not src or not src["is_active"]:
             raise JobNotConfigured("источник hh выключен или не заведён")
-        profiles = pipeline.current_profiles(conn)
+        profiles = pipeline.current_profiles(conn, collecting=True)   # S9: должности на паузе не обходим
+        stopped = pipeline.paused_codes(conn)
         per_profile = int(setting(conn, "crawl_per_profile_pages", 5))
         full_left = int(setting(conn, "hh_full_resume_per_run", 200)) if full_cap is None else full_cap
         max_pages = int(setting(conn, "crawl_max_pages", 2000)) if full_cap is None else \
@@ -125,6 +126,11 @@ def collect_hh(conn_factory: ConnFactory, *, http: httpx.Client | None = None, c
     if profile_id is not None:
         targets = [p for p in profiles if p["id"] == profile_id]
         if not targets:
+            with conn_factory() as conn:
+                code = val(conn, "SELECT code FROM role_profile WHERE id = %s", (profile_id,))
+            if code in stopped:
+                raise JobNotConfigured("поиск людей по должности остановлен при закрытии вакансии — "
+                                       "включится с новой вакансией")
             raise JobNotConfigured("портрет должности не утверждён или не действует")
         if full_cap is not None:   # поиск только по этой должности — и предел страниц под неё
             budget.limit = len(targets) * per_profile + full_left
@@ -286,7 +292,7 @@ def collect_trudvsem(conn_factory: ConnFactory, *, http: httpx.Client | None = N
             raise JobNotConfigured("источник «Работа России» выключен")
         region = str(setting(conn, "trudvsem_region", "2300000000000"))
         oldest = now - timedelta(days=int(setting(conn, "trudvsem_max_age_days", 365)))
-        profiles = pipeline.current_profiles(conn)
+        profiles = pipeline.current_profiles(conn, collecting=True)   # S9: без должностей на паузе
     if not profiles:
         stats.note = "нет утверждённых портретов должностей"
         return stats

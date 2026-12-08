@@ -5,7 +5,7 @@ from datetime import timedelta
 import httpx
 import pytest
 from cryptography.fernet import Fernet
-from factories import hh_item, profile, weak_item
+from factories import closed_vacancy, hh_item, profile, weak_item
 
 from hr import collect, config, db, hh, jobs
 from hr.http import RateLimiter
@@ -397,3 +397,17 @@ def test_s06_crawl_starts_from_day_of_year_profile(conn, conn_factory, clock):
     clock.advance(days=1)            # 300 % 3 = 0
     run(conn_factory, fake, clock)
     assert order() == ["Роль А", "Роль Б", "Роль В"]
+
+
+
+def test_s9_paused_role_not_crawled(conn, conn_factory, clock):
+    """hh-integration S9: должность на паузе не обходится; поиск только по ней — отказ с причиной."""
+    eng = profile(conn)
+    profile(conn, code="otk", title="Инженер ОТК", dept="qc", keywords=["AQL"])
+    closed_vacancy(conn, eng, keep_sourcing=False)
+    fake = FakeHH()
+    run(conn_factory, fake, clock)
+    q = db.rows(conn, "SELECT role_profile_id FROM crawl_queue")
+    assert [r["role_profile_id"] for r in q] != [] and eng["id"] not in [r["role_profile_id"] for r in q]
+    with pytest.raises(jobs.JobNotConfigured, match="остановлен"):
+        run(conn_factory, FakeHH(), clock, profile_id=eng["id"])

@@ -67,9 +67,33 @@ _LIST = """
 def listing(conn: psycopg.Connection, q: str | None = None) -> list[dict]:
     q = (q or "").strip() or None
     items = rows(conn, _LIST, {"q": q, "like": f"%{q}%" if q else None})
+    stopped = paused(conn)
     for p in items:
         p["state"] = state(p)
+        p["sourcing_paused"] = stopped.get(p["code"])   # hh-integration S9: чип «поиск остановлен»
     return items
+
+
+_PAUSED = """
+    SELECT code, vacancy_id, title, closed_at FROM (
+        SELECT DISTINCT ON (rp.code) rp.code, v.id AS vacancy_id, v.title, v.closed_at, v.keep_sourcing
+        FROM vacancy v JOIN role_profile rp ON rp.id = v.role_profile_id
+        WHERE v.state = 'closed'
+        ORDER BY rp.code, v.closed_at DESC NULLS LAST, v.id DESC) last
+    WHERE NOT keep_sourcing AND NOT EXISTS (
+        SELECT 1 FROM vacancy o JOIN role_profile x ON x.id = o.role_profile_id
+        WHERE x.code = last.code AND o.state IN ('open', 'on_hold'))"""
+
+
+def paused(conn: psycopg.Connection) -> dict[str, dict]:
+    """hh-integration S9: должности, поиск людей по которым остановлен: нет открытой или на паузе вакансии,
+    а последняя закрытая — с ответом «нет» на «Продолжать поиск» (vacancy.keep_sourcing = false).
+    {код: {vacancy_id, title, closed_at}} — какой вакансией и когда остановлен."""
+    return {r.pop("code"): r for r in rows(conn, _PAUSED)}
+
+
+def paused_codes(conn: psycopg.Connection) -> set[str]:
+    return set(paused(conn))
 
 
 def get(conn: psycopg.Connection, profile_id: int) -> dict:

@@ -170,7 +170,8 @@ def test_s06_already_in_funnel_409_without_charge(conn, api, clock, s6, fake):
 
 def test_s06_closed_vacancy_409_without_charge(conn, api, clock, s6, fake):
     c, h, _ = api("recruiter")
-    assert c.post(f"/api/vacancy/{s6['vid']}/close", json={"comment": "закрыта"}, headers=h).status_code == 200
+    assert c.post(f"/api/vacancy/{s6['vid']}/close", json={"comment": "закрыта", "keep_sourcing": True},
+                  headers=h).status_code == 200
     r = add(c, h, s6["vid"])
     assert r.status_code == 409 and r.json()["error"] == "vacancy_not_open"
     assert fake.hh_requests() == [] and used(conn, clock) == 0

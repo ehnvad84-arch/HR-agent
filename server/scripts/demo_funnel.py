@@ -457,7 +457,8 @@ class Run:
         """S9: вышел в первый день → можно закрыть; рекрутер закрывает."""
         res = ok(self.mark("demo_rec2", "K", "v2", "passed"), "K: вышел")
         self.check("S9 вышел — можно закрыть", res["offer_close"] is True)
-        ok(self.desk.post("demo_rec2", f"/api/vacancy/{self.vac['v2']}/close", {"comment": CLOSE_COMMENT}),
+        ok(self.desk.post("demo_rec2", f"/api/vacancy/{self.vac['v2']}/close", {"comment": CLOSE_COMMENT,
+                                                                                 "keep_sourcing": True}),
            "закрытие")
 
     def after_close(self) -> None:

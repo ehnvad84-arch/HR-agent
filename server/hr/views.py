@@ -54,6 +54,15 @@ def _card(c: dict | None) -> dict:
             "summary": summary}
 
 
+def _paused(conn: psycopg.Connection) -> dict[str, dict]:
+    from .profiles import paused  # profiles → pipeline → alerts: импорт здесь, без цикла
+    return paused(conn)
+
+
+def _paused_codes(conn: psycopg.Connection) -> set[str]:
+    return set(_paused(conn))
+
+
 def today(conn: psycopg.Connection, now: datetime) -> dict:
     """S4, S5, S36, S37: сигналы, подтверждения, зависшие, встречи на сегодня и завтра."""
     limit = int(setting(conn, "daily_cards_limit", 12))
@@ -63,9 +72,9 @@ def today(conn: psycopg.Connection, now: datetime) -> dict:
         FROM alert a
         LEFT JOIN role_profile rp ON rp.id = a.role_profile_id
         LEFT JOIN match m ON m.person_id = a.person_id AND m.role_profile_id = a.role_profile_id
-        WHERE a.state = 'new'
+        WHERE a.state = 'new' AND (rp.code IS NULL OR rp.code <> ALL(%s))     -- hh-integration S9: не на паузе
         ORDER BY m.score DESC NULLS LAST, a.created_at DESC
-        LIMIT %s""", (limit,))
+        LIMIT %s""", (sorted(_paused_codes(conn)), limit))
     actions = rows(conn, """
         SELECT q.id AS action_id, q.kind::text AS kind, q.person_id, q.candidate_id, q.vacancy_id, q.proposed_at,
                v.title AS vacancy_title
@@ -129,9 +138,9 @@ def manager_today(conn: psycopg.Connection, sc, now: datetime) -> dict:
         FROM alert a
         JOIN role_profile rp ON rp.id = a.role_profile_id
         LEFT JOIN match m ON m.person_id = a.person_id AND m.role_profile_id = a.role_profile_id
-        WHERE a.state = 'new' AND rp.code = ANY(%s)
+        WHERE a.state = 'new' AND rp.code = ANY(%s) AND rp.code <> ALL(%s)   -- hh-integration S9
         ORDER BY m.score DESC NULLS LAST, a.created_at DESC
-        LIMIT %s""", (list(sc.codes), limit))
+        LIMIT %s""", (list(sc.codes), sorted(_paused_codes(conn)), limit))
     floor = int(setting(conn, "watch_threshold", 60))
     vacancies = rows(conn, _MANAGER_VACANCIES.replace("(CURRENT)", f"({CURRENT})"), (floor, list(sc.vacancies)))
     people = cards(conn, [r["person_id"] for r in signals])
@@ -237,6 +246,7 @@ WITH best AS (
     FROM match m JOIN role_profile rp ON rp.id = m.role_profile_id JOIN department d ON d.id = rp.department_id
     WHERE (%(code)s::text IS NULL OR rp.code = %(code)s) AND rp.id IN (CURRENT)
       AND (%(codes)s::text[] IS NULL OR rp.code = ANY(%(codes)s))
+      AND (%(code)s::text IS NOT NULL OR rp.code <> ALL(%(paused)s))      -- S9: без fit — не на паузе
     ORDER BY m.person_id, m.score DESC
 ), people AS (
     SELECT p.id AS person_id, p.label, p.city, p.last_event_at AS updated, p.candidate_id,
@@ -256,6 +266,15 @@ WITH best AS (
     WHERE (%(code)s::text IS NULL OR (p.watch <> 'dropped' AND NOT EXISTS (
             SELECT 1 FROM decision_log dl JOIN role_profile x ON x.id = dl.role_profile_id
             WHERE dl.person_id = p.id AND dl.kind = 'reject' AND x.code = %(code)s)))
+      -- hh-integration S9: без fit не показываем людей по должностям на паузе — прошедших порог только по ним;
+      -- кандидаты остаются
+      AND (%(code)s::text IS NOT NULL OR p.candidate_id IS NOT NULL OR cardinality(%(paused)s::text[]) = 0
+           OR NOT EXISTS (SELECT 1 FROM match m JOIN role_profile x ON x.id = m.role_profile_id
+                          WHERE m.person_id = p.id AND x.id IN (CURRENT) AND x.code = ANY(%(paused)s)
+                            AND m.score >= %(floor)s)
+           OR EXISTS (SELECT 1 FROM match m JOIN role_profile x ON x.id = m.role_profile_id
+                      WHERE m.person_id = p.id AND x.id IN (CURRENT) AND x.code <> ALL(%(paused)s)
+                        AND m.score >= %(floor)s))
 )
 SELECT *, count(*) OVER () AS total FROM people
 WHERE (%(dept)s::text IS NULL OR dept_code = %(dept)s OR dept = %(dept)s)
@@ -279,15 +298,20 @@ def base(conn: psycopg.Connection, *, dept=None, city=None, role=None, score_min
     sql = _BASE.replace("(CURRENT)", f"({CURRENT})").format(join="JOIN" if role_code or codes is not None
                                                              else "LEFT JOIN",
                                                              order=SORTS[sort], dir=direction)
+    stopped = _paused(conn)
     items = rows(conn, sql, {"code": role_code, "codes": list(codes) if codes is not None else None,
                              "me": me, "dept": dept, "city": city, "role": role, "score_min": score_min,
-                             "where": where, "source": source, "limit": size, "offset": max(page, 0) * size})
+                             "where": where, "source": source, "limit": size, "offset": max(page, 0) * size,
+                             "paused": sorted(stopped), "floor": int(setting(conn, "watch_threshold", 60))})
     total = items[0]["total"] if items else 0
     for r in items:
         r.pop("total")
         r["where"] = r.pop("where_")
         r["sources"] = list(r["sources"] or [])
-    return {"items": items, "total": total, "page": page, "page_size": size}
+    out = {"items": items, "total": total, "page": page, "page_size": size}
+    if role_code and role_code in stopped:
+        out["paused"] = stopped[role_code]      # S9: «Поиск по должности остановлен при закрытии «…» ДД.ММ»
+    return out
 
 
 def schema(conn: psycopg.Connection) -> dict:

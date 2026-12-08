@@ -304,7 +304,8 @@ def test_s8_s9_first_day_offer_close_then_closed_vacancy(conn, api, prof, boss, 
         assert mark(r, h, vid, cid, slot=open_slot(conn, cid, vid), outcome="passed").status_code == 200
     out = mark(r, h, vid, cid, slot=8, outcome="passed")
     assert out.status_code == 200 and out.json() == {"next_slot": None, "offer_close": True}
-    assert r.post(f"/api/vacancy/{vid}/close", json={"comment": CLOSE_200}, headers=h).status_code == 200
+    assert r.post(f"/api/vacancy/{vid}/close", json={"comment": CLOSE_200, "keep_sourcing": True},
+                  headers=h).status_code == 200
     closed = mark(r, h, vid, late, slot=1, outcome="passed")
     assert closed.status_code == 409 and closed.json()["error"] == "vacancy_closed"
     assert mark(r, h, vid, late, slot=1, outcome="refused", reason="conditions").status_code == 200
@@ -593,7 +594,7 @@ def test_s8_one_char_comment_everywhere_empty_422(conn, api, prof, boss, clock):
         assert ok.status_code == 200, (kind, ok.text)
 
     assert r.post(f"/api/vacancy/{vid}/close", json={"comment": ""}, headers=h).status_code == 422
-    closed = r.post(f"/api/vacancy/{vid}/close", json={"comment": "х"}, headers=h)
+    closed = r.post(f"/api/vacancy/{vid}/close", json={"comment": "х", "keep_sourcing": True}, headers=h)
     assert closed.status_code == 200 and closed.json()["state"] == "closed"
 
 
@@ -610,4 +611,5 @@ def test_s8_human_setting_kept_by_release_014(conn, conn_factory, api, prof, bos
     vid = new_vacancy(r, h, prof, boss)
     short = r.post(f"/api/vacancy/{vid}/close", json={"comment": "х"}, headers=h)
     assert short.status_code == 422 and "200" in short.json()["message"]
-    assert r.post(f"/api/vacancy/{vid}/close", json={"comment": CLOSE_200}, headers=h).status_code == 200
+    assert r.post(f"/api/vacancy/{vid}/close", json={"comment": CLOSE_200, "keep_sourcing": True},
+                  headers=h).status_code == 200

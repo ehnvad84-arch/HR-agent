@@ -146,13 +146,21 @@ def with_synonyms(conn: psycopg.Connection, profiles: list[dict]) -> list[dict]:
     return profiles
 
 
-def current_profiles(conn: psycopg.Connection) -> list[dict]:
-    """Действующая версия по каждому коду: активна, утверждена, утверждена последней (S17)."""
-    return with_synonyms(conn, rows(conn, """
+def current_profiles(conn: psycopg.Connection, collecting: bool = False) -> list[dict]:
+    """Действующая версия по каждому коду: активна, утверждена, утверждена последней (S17).
+    collecting — только те, по которым ищем людей: без должностей на паузе (hh-integration S9) — для обхода
+    и порога заведения; оценки уже заведённых считаются по всем."""
+    out = with_synonyms(conn, rows(conn, """
         SELECT DISTINCT ON (rp.code) rp.*, d.code AS dept_code
         FROM role_profile rp JOIN department d ON d.id = rp.department_id
         WHERE rp.is_active AND rp.approved_by IS NOT NULL AND rp.approved_at IS NOT NULL
         ORDER BY rp.code, rp.approved_at DESC, rp.id DESC"""))
+    return [p for p in out if p["code"] not in paused_codes(conn)] if collecting else out
+
+
+def paused_codes(conn: psycopg.Connection) -> set[str]:
+    from . import profiles  # profiles импортирует pipeline — импорт здесь, без цикла
+    return profiles.paused_codes(conn)
 
 
 def keyword_terms(profiles: list[dict]) -> set[str]:
@@ -479,6 +487,12 @@ def _finish(conn: psycopg.Connection, res: ProcessResult, now: datetime, profile
     return res
 
 
+def _collecting(conn: psycopg.Connection, profiles: list[dict]) -> list[dict]:
+    """Порог заведения — без должностей на паузе (hh-integration S9)."""
+    stopped = paused_codes(conn)
+    return [p for p in profiles if p["code"] not in stopped]
+
+
 def process(conn: psycopg.Connection, source: dict, n: Norm, raw: dict, now: datetime,
             vec: list[float] | None = None, force: bool = False) -> ProcessResult:
     """Приём одного резюме: от записи до оценок. Вызывается внутри транзакции резюме.
@@ -492,7 +506,7 @@ def process(conn: psycopg.Connection, source: dict, n: Norm, raw: dict, now: dat
     if obs.person_id is None:
         if force:
             forced_card(conn, res, source["code"], n, raw, now, profiles, vec)
-        elif not card_for_observation(conn, res, source["code"], n, now, profiles, vec):
+        elif not card_for_observation(conn, res, source["code"], n, now, _collecting(conn, profiles), vec):
             return res              # «увидел, но мимо»: наблюдение лежит до следующего изменения
     else:
         res.events = (events_from_diff(obs.diff, keyword_terms(profiles)) if obs.changed
@@ -541,9 +555,10 @@ def rescore_profile(conn_factory: ConnFactory, role_profile_id: int, now: dateti
                                   AND (o.retention_until IS NULL OR o.retention_until >= %s::date)
                                 ORDER BY o.id LIMIT %s""", (last, now, BATCH))
             profiles = current_profiles(conn)
+            collecting = _collecting(conn, profiles)       # hh-integration S9: порог — без должностей на паузе
             for o in obs:
                 res = ProcessResult(o["id"], False, False)
-                if card_for_observation(conn, res, o["code"], normalize(o["code"], o["raw"]), now, profiles):
+                if card_for_observation(conn, res, o["code"], normalize(o["code"], o["raw"]), now, collecting):
                     _finish(conn, res, now, profiles)
                     stats.persons += int(res.person_created)
         if not obs:

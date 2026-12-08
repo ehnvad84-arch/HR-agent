@@ -159,7 +159,8 @@ def test_s01_relink_same_vacancy_replaces_link(conn, api, prof, boss, fake):
 def test_s01_closed_vacancy_409_without_hh_request(conn, api, prof, boss, fake):
     c, h, _ = api("recruiter")
     vid = new_vacancy(c, h, prof, boss)
-    assert c.post(f"/api/vacancy/{vid}/close", json={"comment": "закрыта"}, headers=h).status_code == 200
+    assert c.post(f"/api/vacancy/{vid}/close", json={"comment": "закрыта", "keep_sourcing": True},
+                  headers=h).status_code == 200
     r = link(c, h, vid)
     assert r.status_code == 409 and r.json()["error"] == "vacancy_closed"
     assert fake.hh_requests() == []

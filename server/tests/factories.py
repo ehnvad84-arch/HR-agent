@@ -108,3 +108,11 @@ def own_unit(conn, user_id: int, role_code: str, name: str = "Проверочн
                     VALUES (%s, %s, %s, %s, 1)""", (f"p-{user_id}-{role_code}", uid, key, role_code))
     db.run(conn, "UPDATE app_user SET org_unit_id = %s WHERE id = %s", (uid, user_id))
     return uid
+
+
+def closed_vacancy(conn, prof: dict, keep_sourcing: bool = False, title: str = "Закрытая вакансия",
+                   closed_at=None) -> int:
+    """hh-integration S9: закрытая вакансия должности; keep_sourcing=False — «Нет» на «Продолжать поиск»."""
+    return db.val(conn, """INSERT INTO vacancy (role_profile_id, title, state, close_comment, closed_at, keep_sourcing)
+                           VALUES (%s, %s, 'closed', 'закрыта', coalesce(%s, current_date), %s) RETURNING id""",
+                  (prof["id"], title, closed_at, keep_sourcing))

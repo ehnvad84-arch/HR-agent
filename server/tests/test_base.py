@@ -1,10 +1,10 @@
 """T13 workplace: база с фильтрами и сортировкой, поиск по смыслу, подходящие к вакансии (S19, S20, S22)."""
 import pytest
-from factories import hh_item, profile, source
+from factories import closed_vacancy, hh_item, profile, source
 
 from hr import db, search
 from hr.normalize import normalize
-from hr.pipeline import process
+from hr.pipeline import process, rescore_person
 
 LONG = "Не подходит по опыту: " + "много лет в рознице, профильной электроники нет, ожидания выше вилки. " * 4
 
@@ -103,3 +103,27 @@ def test_s49_fit_scores_by_this_role(conn, api, base):
     c.post("/api/decision", json={"person_id": a, "kind": "reject", "role_profile_id": prof["id"], "comment": LONG},
            headers=h)
     assert [x["person_id"] for x in c.get("/api/base", params={"fit": prof["code"]}).json()["items"]] == [b]
+
+
+
+def test_s9_paused_role_hidden_from_base_without_fit(conn, api, base, clock):
+    """hh-integration S9: люди по должности на паузе в «Базе» без fit не показываются (кандидаты — остаются);
+    с fit — выдача та же, плюс сведения о закрытии для пустой карточки."""
+    prof, a, b = base
+    otk = profile(conn, code="otk", title="Инженер ОТК", dept="qc", keywords=["AQL"])
+    for pid in (a, b):
+        rescore_person(conn, pid)                         # оценки по ОТК у обоих
+    cid = db.val(conn, """INSERT INTO candidate (person_id, fio, status, retention_until)
+                          VALUES (%s, 'Кандидат К. К.', 'first_message_sent', current_date + 100) RETURNING id""",
+                 (b,))
+    db.run(conn, "UPDATE person SET candidate_id = %s WHERE id = %s", (cid, b))
+    vid = closed_vacancy(conn, prof, keep_sourcing=False, title="Инженер в отдел")
+    c, _, _ = api()
+    r = c.get("/api/base").json()
+    assert {x["person_id"] for x in r["items"]} == {b}, "кандидат остаётся, остальные — по должности на паузе"
+    assert {x["role_code"] for x in r["items"]} == {otk["code"]}
+    assert r.get("paused") is None
+    fit = c.get("/api/base", params={"fit": prof["code"]}).json()
+    assert fit["paused"]["vacancy_id"] == vid and fit["paused"]["title"] == "Инженер в отдел"
+    db.run(conn, "UPDATE vacancy SET keep_sourcing = true WHERE id = %s", (vid,))
+    assert {x["person_id"] for x in c.get("/api/base").json()["items"]} == {a, b}
