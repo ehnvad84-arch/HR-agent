@@ -330,6 +330,18 @@ left() { MANUAL+=("руками $1: $2"); }
 # --- Шаг tei (S4): служба bge-m3 в Docker без sudo. Образ — только по digest выпуска, порт — только 127.0.0.1.
 # Отвечающую службу не трогаем (шаг тогда «уже сделано»); остановленный контейнер — docker start, без замены
 TEI_TRIVY="не проверялся"
+TEI_CREATED=""  # контейнер создан этим запуском из образа выпуска
+tei_running() {  # digest образа работающей службы — docker inspect; нет Docker или контейнера — «неизвестен»
+  local id rd
+  if ! command -v docker >/dev/null || ! docker info >/dev/null 2>&1 8>&-; then printf 'неизвестен'; return; fi
+  id="$(docker inspect -f '{{.Image}}' "$TEI_NAME" 8>&- 2>/dev/null)" && [ -n "$id" ] \
+    || { printf 'неизвестен'; return; }
+  rd="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$id" 8>&- 2>/dev/null)" || rd=""
+  if grep -qF "@$TEI_DIGEST" <<<"$rd"; then printf '%s' "$TEI_DIGEST"
+  elif [[ "$rd" =~ @(sha256:[0-9a-f]{64}) ]]; then printf '%s' "${BASH_REMATCH[1]}"
+  else printf 'неизвестен (образ %s без digest реестра)' "$id"
+  fi
+}
 tei_trivy() {  # 0 — запускать, 1 — нет (CRITICAL без «д» человека)
   local out rc=0 crit high img="$TEI_IMAGE@$TEI_DIGEST"
   if ! command -v trivy >/dev/null; then
@@ -400,7 +412,7 @@ do_tei() {
         --cpus "$TEI_CPUS" "$img" --model-id BAAI/bge-m3 --revision "$BGE_REVISION" >/dev/null 8>&-; then
       left 7.1 "служба bge-m3: docker run не прошёл"; return
     fi
-    created=1
+    created=1; TEI_CREATED=1
   fi
   if ! tei_port_ok; then
     if [ -n "$created" ]; then docker rm -f "$TEI_NAME" >/dev/null 8>&- || true
@@ -823,7 +835,10 @@ for s in "${WANTED[@]}"; do
   [ -n "${STEP_RES[$name]-}" ] || continue
   stats+="$sep$(json_s "$name"):$(json_s "${STEP_RES[$name]}")"; sep=","
 done
-stats+="},\"tei_digest\":$(json_s "$TEI_DIGEST"),\"bge_revision\":$(json_s "$BGE_REVISION"),\"trivy\":$(json_s "$TEI_TRIVY")}"
+# образ службы: созданной этим запуском — образ выпуска; уже работавшей — по docker inspect (S4)
+if [ -n "$TEI_CREATED" ]; then TEI_RUN="$TEI_DIGEST"; else TEI_RUN="$(tei_running)"; fi
+stats+="},\"tei_digest\":$(json_s "$TEI_RUN"),\"tei_release_digest\":$(json_s "$TEI_DIGEST")"
+stats+=",\"bge_revision\":$(json_s "$BGE_REVISION"),\"trivy\":$(json_s "$TEI_TRIVY")}"
 if [ -n "$FAILED" ]; then
   hr job-record upgrade --failed --error "update.sh не прошёл" --stats "$stats" >/dev/null 2>&1 || true
 elif ! hr job-record upgrade --stats "$stats" >/dev/null 2>&1; then
@@ -848,7 +863,8 @@ section() {  # $1 заголовок, дальше строки
   section "уже сделано" ${ALREADY[@]+"${ALREADY[@]}"}
   section "проверено" ${CHECKED[@]+"${CHECKED[@]}"}
   section "осталось руками (раздел ОБНОВЛЕНИЕ_портала.md)" ${MANUAL[@]+"${MANUAL[@]}"} "$ALWAYS"
-  echo "образ bge-m3: $TEI_IMAGE@$TEI_DIGEST ($TEI_TAG), веса BAAI/bge-m3 $BGE_REVISION, trivy: $TEI_TRIVY"
+  echo "образ bge-m3: работает $TEI_RUN; образ выпуска: $TEI_IMAGE@$TEI_DIGEST ($TEI_TAG), веса BAAI/bge-m3" \
+    "$BGE_REVISION, trivy: $TEI_TRIVY"
   if [ -n "$UPDATE_OUT" ] && [ -f "$UPDATE_OUT" ]; then
     echo "вывод update.sh:"
     sed 's/^/  /' "$UPDATE_OUT"

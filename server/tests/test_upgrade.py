@@ -112,10 +112,13 @@ export TMUX=fake
 "$@"
 exit 0
 """,
-    # docker: info — только с DOCKER_OK; inspect — состояние DOCKER_STATE; run/start «запускают» службу
+    # docker: info — только с DOCKER_OK; inspect — состояние DOCKER_STATE или id образа контейнера; image inspect —
+    # digest реестра DOCKER_REPO_DIGESTS; run/start «запускают» службу
     "docker": """case "${1:-}" in
   info) [ -n "${DOCKER_OK:-}" ] || { echo "permission denied" >&2; exit 1; } ;;
-  inspect) [ -n "${DOCKER_STATE:-}" ] || exit 1; echo "$DOCKER_STATE" ;;
+  inspect) [ -n "${DOCKER_STATE:-}" ] || exit 1
+           case "$*" in *"{{.Image}}"*) echo sha256:0a1b2c ;; *) echo "$DOCKER_STATE" ;; esac ;;
+  image) [ "${2:-}" = inspect ] && echo "${DOCKER_REPO_DIGESTS-}" ;;
   pull) [ -z "${DOCKER_PULL_FAIL:-}" ] || exit 1 ;;
   run) echo 0123abcd; touch "$CALLS.tei" ;;
   start) touch "$CALLS.tei" ;;
@@ -734,9 +737,33 @@ def test_s4_conf_example_tei_commented():
 
 
 def test_s4_service_answers_no_docker(up):
+    """Отвечающую службу не трогаем: из docker — только чтение (info, inspect для digest в отчёт)."""
     code, out = up("--yes", TEI_UP="1", DOCKER_OK="1")
     assert "служба bge-m3 (поиск по смыслу): уже сделано" in out, out
-    assert _docker(up) == [] and not _trivy(up)
+    assert [ln for ln in _docker(up) if not ln.startswith(("docker info", "docker inspect", "docker image inspect"))] \
+        == [] and not _trivy(up)
+
+
+OTHER_DIGEST = "sha256:" + "e" * 64
+
+
+@pytest.mark.parametrize("how", ["other", "release", "no_docker", "no_container"])
+def test_s4_answering_service_running_digest_in_report(up, how):
+    """m6: у отвечающей службы в отчёте и журнале — digest работающего контейнера (docker inspect); без Docker или
+    без контейнера — «неизвестен»; digest выпуска — отдельным полем."""
+    release = _const("TEI_DIGEST")
+    env = {"other": {"DOCKER_OK": "1", "DOCKER_STATE": "running", "DOCKER_REPO_DIGESTS": f"{TEI_IMAGE}@{OTHER_DIGEST}"},
+           "release": {"DOCKER_OK": "1", "DOCKER_STATE": "running", "DOCKER_REPO_DIGESTS": f"{TEI_IMAGE}@{release}"},
+           "no_docker": {}, "no_container": {"DOCKER_OK": "1"}}[how]
+    code, out = up("--yes", TEI_UP="1", **env)
+    want = {"other": OTHER_DIGEST, "release": release}.get(how, "неизвестен")
+    report = _report(up)
+    assert f"образ bge-m3: работает {want}; образ выпуска: {TEI_IMAGE}@{release}" in report, report
+    rec = [ln for ln in _calls(up).splitlines() if ln.startswith("hr.cli job-record upgrade --stats ")]
+    stats = json.loads(rec[0].split(" --stats ", 1)[1])
+    assert stats["tei_digest"] == want and stats["tei_release_digest"] == release
+    assert [ln for ln in _docker(up) if not ln.startswith(("docker info", "docker inspect", "docker image inspect"))] \
+        == []
 
 
 def test_s4_pull_and_run_by_digest_localhost_only(up):
