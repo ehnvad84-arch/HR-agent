@@ -11,13 +11,11 @@ import hashlib
 import logging
 import re
 from datetime import datetime
-from urllib.parse import parse_qsl, urlparse
 
 import httpx
 
 from . import hh, jobs
 from .clock import Clock
-from .config import get_config
 from .db import ConnFactory, j, one, rows, run
 from .http import PageBudget, RateLimiter
 
@@ -126,10 +124,11 @@ def open_contact(conn_factory: ConnFactory, action_id: int, user_id: int, http: 
                 found = fresh["contact"]
             else:
                 url = ((fresh.get("actions") or {}).get("get_with_contact") or {}).get("url") or ""
-                u, base = urlparse(url), urlparse(get_config().hh_api)
-                if u.scheme != "https" or u.hostname != base.hostname:
-                    raise Upstream("hh вернул ссылку на чужой адрес — контакт не открыт")
-                found, spent = api.get(u.path, dict(parse_qsl(u.query))).get("contact") or [], True
+                try:
+                    path, query = hh.api_path(url)
+                except hh.ForeignUrl:
+                    raise Upstream("hh вернул ссылку на чужой адрес — контакт не открыт") from None
+                found, spent = api.get(path, query).get("contact") or [], True
         except Upstream as e:
             _release(conn_factory, action_id, "foreign_host")
             raise e

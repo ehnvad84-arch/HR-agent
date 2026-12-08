@@ -32,6 +32,7 @@ from .api import vacancies as vacancies_api
 from .api import version as version_api
 from .clock import Clock
 from .deps import get_clock, get_conn_factory, get_hh_http
+from .http import RateLimiter
 
 log = logging.getLogger(__name__)
 app = FastAPI(title="Агент подбора", docs_url=None, redoc_url=None, openapi_url=None)
@@ -56,8 +57,11 @@ def hh_callback(code: str, state: str,
             hh.consume_state(conn, state, now)
     except hh.StateError:
         raise HTTPException(400, "Ссылка недействительна: получите новую командой hr.cli hh-auth") from None
+    limiter = RateLimiter(clock)
     try:
+        hh.pass_gate(conn_factory, limiter)
         tokens = hh.exchange_code(http, code)
+        hh.pass_gate(conn_factory, limiter)
         employer = hh.check_employer(http, tokens["access_token"])
     except hh.EmployerMismatch:
         raise HTTPException(403, "Учётная запись не относится к работодателю компании") from None
