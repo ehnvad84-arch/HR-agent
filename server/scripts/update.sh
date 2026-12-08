@@ -130,7 +130,7 @@ say "2/9 проверки"
 # свои файлы установки git не показывает и у v1.0.0, где их нет в .gitignore
 exclude="$(git rev-parse --git-path info/exclude)"
 mkdir -p "$(dirname "$exclude")"
-for p in .venv .venvs/ .releases/ update.conf; do
+for p in .venv .venvs/ .releases/ update.conf '.update.conf.*'; do
   grep -qxF "$p" "$exclude" 2>/dev/null || echo "$p" >>"$exclude"
 done
 dirty="$(git status --porcelain)"
