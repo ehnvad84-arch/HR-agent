@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Портал подбора — вопросы</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#1c1f24;--muted:#5c6470;--line:#d9dde3;--accent:#1f6f43;--accent-tint:#e4f2ea;--warn:#8a5a00;--warn-tint:#fff4dc;--focus:#2563eb}
+@media (prefers-color-scheme:dark){:root{--bg:#15171a;--card:#1f2226;--ink:#e9ecef;--muted:#a3abb5;--line:#353a41;--accent:#5cc28a;--accent-tint:#1d3328;--warn:#f0c060;--warn-tint:#3a3020;--focus:#7aa2ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+main{max-width:760px;margin:0 auto;padding:24px 16px 120px}
+h1{font-size:24px;margin:0 0 6px}
+.lead{color:var(--muted);margin:0 0 20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;margin-bottom:16px}
+.who label{display:block;font-weight:600;margin-bottom:6px}
+input[type=text],textarea,select{width:100%;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+textarea{min-height:84px;resize:vertical}
+:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+.progress{height:6px;background:var(--line);border-radius:6px;overflow:hidden;margin:8px 0 18px}
+.progress>i{display:block;height:100%;background:var(--accent);width:0;transition:width .2s}
+.meta{display:flex;justify-content:space-between;color:var(--muted);font-size:14px}
+.sec{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--accent);font-weight:700;margin:0 0 6px}
+.q h2{font-size:20px;margin:0 0 8px}
+.why{color:var(--muted);font-size:14px;margin:0 0 14px}
+.opts{display:grid;gap:8px;margin:0 0 14px}
+.opt{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:10px;padding:10px 12px;cursor:pointer}
+.opt:has(input:checked){border-color:var(--accent);background:var(--accent-tint)}
+.opt input{margin-top:4px}
+.press{background:var(--warn-tint);color:var(--warn);border-radius:10px;padding:10px 12px;font-size:14px;margin:0 0 8px}
+.lbl{font-weight:600;font-size:14px;margin:12px 0 6px;display:block}
+.map{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px;align-items:center}
+.nav{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:12px 16px}
+.nav .in{max-width:760px;margin:0 auto;display:flex;gap:10px;justify-content:space-between;align-items:center}
+button{font:inherit;border-radius:10px;padding:10px 16px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button.main{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+@media (prefers-color-scheme:dark){button.main{color:#10140f}}
+button:disabled{opacity:.45;cursor:default}
+.list{margin:0;padding-left:20px}
+.list li{margin:4px 0}
+.list a{color:inherit}
+.ok{color:var(--accent);font-weight:600}
+.hint{color:var(--muted);font-size:14px}
+pre{white-space:pre-wrap;word-break:break-word;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:12px;font-size:12px;max-height:240px;overflow:auto}
+@media (max-width:560px){.map{grid-template-columns:1fr}.map .pl{font-weight:600;margin-top:6px}}
+</style>
+</head>
+<body>
+<main>
+  <h1>Портал подбора: следующий этап</h1>
+  <p class="lead">Вопросы к отделу персонала по вашим замечаниям от декабря — чтобы следующий этап сделать так, как вам нужно. Вопросы неудобные специально: чем точнее ответ, тем меньше переделок. Отвечайте как есть сейчас, а не как должно быть. Ответы сохраняются в этом браузере — можно закрыть и продолжить позже.</p>
+
+  <div class="card who">
+    <label for="who">Как вас зовут</label>
+    <input id="who" type="text" autocomplete="name" placeholder="Имя и фамилия">
+  </div>
+
+  <div class="meta"><span id="pos"></span><span id="done"></span></div>
+  <div class="progress" aria-hidden="true"><i id="bar"></i></div>
+
+  <section class="card q" id="qbox" aria-live="polite"></section>
+  <section class="card" id="finish" hidden></section>
+</main>
+
+<nav class="nav" aria-label="Переход по вопросам">
+  <div class="in">
+    <button id="prev" type="button">← Назад</button>
+    <button id="all" type="button">Все вопросы</button>
+    <button id="next" type="button" class="main">Дальше →</button>
+  </div>
+</nav>
+
+<script>
+"use strict";
+const FORM = "hr-feedback-2026-12";
+const VERSION = "2026-12-07";
+const STORE = FORM + ":" + VERSION;
+
+const PORTAL_STAGES = ["Отобран агентом", "Написали", "Ответил", "Телефонное интервью", "Встреча с руководителем",
+  "Тестовое задание", "Проверка СБ", "Оффер", "Резерв"];
+const REPORT_STAGES = ["— не считать в отчёте —", "Резюме (отобранные рекрутером)", "Первичный контакт", "Пройденное интервью",
+  "Интервью", "Собеседование", "Проверка СБ", "Оффер", "Вышел в первый день", "Не знаю"];
+
+// type: one — один вариант; many — несколько; text — свободный ответ; texts — несколько полей; map — соответствие этапов
+const Q = [
+  {s:"Вакансии", id:"comment_len", type:"one", t:"Сколько знаков нужно в комментарии при закрытии вакансии, «отложить» и «не наш»?",
+   why:"Сейчас 200 — это ошибка с нашей стороны: 10 ноября договорились о 100, но не сделали. Исправим в ближайшем обновлении.",
+   o:["100 знаков","50 знаков","Комментарий обязателен, но без минимума длины"], comment:true},
+  {s:"Вакансии", id:"close_watch", type:"one", t:"Вакансию закрыли. Что делать с поиском людей по этой должности?",
+   why:"Сейчас вакансия и должность — разные вещи: вакансию закрыли, а портал продолжает собирать людей по должности, чтобы к следующему найму база уже была. Вы видите это как спам.",
+   o:["Спрашивать при закрытии: «продолжать наблюдение по должности?»","Всегда останавливать поиск вместе с вакансией","Продолжать собирать в базу, но не показывать таких людей в «Сегодня»"], comment:true},
+
+  {s:"hh.ru", id:"add_by_link", type:"one", t:"Вы видите подходящего человека на hh, а портал его не показал. Как удобнее добавить его в воронку вакансии?",
+   why:"Сейчас портал сам ищет на hh по профилю и не умеет взять конкретное резюме. Это нужно исправить в первую очередь.",
+   o:["Вставить ссылку на резюме hh в портал — он скачает резюме и поставит человека на «Отобранные резюме»","Расширение для браузера: кнопка «В портал» прямо на странице резюме hh","Нужно и то, и другое"], comment:true},
+  {s:"hh.ru", id:"hh_vacancies", type:"one", t:"Как портал должен работать с вашими вакансиями на hh и откликами?",
+   why:"10 ноября решили: вакансия hh связывается с вакансией портала, отклики сразу идут в воронку. Уточняем, чтобы не завалить воронку.",
+   o:["Все отклики сами попадают в воронку вакансии, рекрутер разбирает их там","Портал только считает число откликов, людей не переносит","В воронку попадают только те отклики, которые рекрутер отметил на hh или в портале"], comment:true},
+  {s:"hh.ru", id:"viewed_row", type:"one", t:"«На вакансию пришло 200 откликов, мы все отсмотрели — должна быть цифра 200». Где её показывать в отчёте?",
+   why:"В вашем отчёте первая строка — «Отобранные резюме». Отсмотренных там нет.",
+   o:["Новая первая строка «Отсмотрено» (отклики + найденные поиском) перед «Отобранными резюме»","Считать отклики сразу в «Отобранные резюме»","Отдельная цифра над отчётом, в воронку не входит"], comment:true},
+  {s:"hh.ru", id:"extension", type:"one", t:"Расширение для браузера, чтобы считать «отсмотрено»: что оно должно делать?",
+   why:"Расширение нужно ставить на каждый компьютер и обновлять. Если ссылка и автоматические отклики закроют задачу — можно обойтись без него.",
+   o:["Только кнопка «В портал» на странице резюме","Само считать каждое открытое резюме на hh как «отсмотренное»","Не нужно, если будут ссылка и отклики"], comment:true},
+
+  {s:"База", id:"surname", type:"one", t:"Поиск по фамилии в «Базе» — кто им пользуется?",
+   why:"Поиска по фамилии сейчас действительно нет. 10 ноября решили: поиск по телефону и ФИО — только отдел персонала.",
+   o:["Весь отдел персонала","Отдел персонала и руководители — по своим вакансиям","Только руководитель отдела персонала"], comment:true},
+  {s:"База", id:"managers_see", type:"one", t:"Руководитель подразделения видит только свои вакансии. Что он должен видеть по своим кандидатам?",
+   why:"Сейчас: чужие вакансии, кандидатов и комментарии других подразделений руководитель не видит совсем. По своим — доску, этапы, ФИО и фото, комментарии к отметкам без телефонов и почты; контакты — нет.",
+   o:["Оставить как сейчас","Этапы видит, комментарии рекрутеров — нет","Видит только итог собеседования, остальное скрыто"], comment:true},
+  {s:"База", id:"dossier_roles", type:"one", t:"В досье человека сейчас много должностей «на всякий случай». Как правильно?",
+   why:"На вашем снимке руководитель ВЭД получил 69 баллов по «руководителю автоматизации», хотя ключевых слов 0 из 17: баллы набрали стаж и город. Это ошибка счёта — исправим: без совпадения ключей и должности должность не засчитывается.",
+   o:["Только должность или вакансия, откуда открыли досье; остальные подходящие — свёрнутым списком","Только одна лучшая должность","Как сейчас, но без случайных совпадений"], comment:true},
+
+  {s:"Профили", id:"profile_source", type:"one", t:"Профиль в портале будет вашей таблицей (как «Профиль должности линейного сотрудника»), не из должностной инструкции. Что делаем с готовыми профилями?",
+   why:"Вы правы: ДИ — это обязанности, а не требования для подбора. Портал будет искать и оценивать только по утверждённому вами профилю.",
+   o:["Пришлём готовые профили (Word) — перенесите их, остальные заполняем по шаблону при старте подбора","Только новый шаблон в портале, старые не переносим","Пришлём шаблон, профили заведём сами"],
+   press:"Если есть разные шаблоны (линейный сотрудник, специалист, руководитель) — перечислите.", comment:true},
+  {s:"Профили", id:"profile_owner", type:"one", t:"Кто меняет профиль?",
+   why:"Вы писали: рекрутер заполняет при найме, руководители вносят изменения через согласование.",
+   o:["Рекрутер заполняет, руководитель подразделения предлагает правки, руководитель отдела персонала утверждает","Руководитель подразделения утверждает сам","Меняет и утверждает только руководитель отдела персонала"], comment:true},
+  {s:"Профили", id:"agent_features", type:"one", t:"Признаки, которые придумал портал: «держится на месте», «опыт в компании-доноре», «открытый код», «близость по смыслу». Что с ними делать?",
+   why:"Ошибку «держится на месте» мы подтвердили: рост внутри одной компании портал считал сменой работы. Исправим в любом случае.",
+   o:["Убрать все — оценка только по полям вашего профиля","Оставить, но выключенными по умолчанию: включаете сами для нужной должности","Оставить как есть после исправления ошибки"], comment:true},
+  {s:"Профили", id:"empty_resume", type:"one", t:"У человека почти пустое резюме (как в вашем примере). Как его показывать?",
+   why:"По пустому тексту портал не может оценить человека — у него будет низкий балл, и вы его не увидите.",
+   o:["Отдельным списком «мало данных — стоит прозвонить»","Показывать как всех, с низким баллом","Не показывать"], comment:true},
+
+  {s:"Главное", id:"first", type:"one", t:"Что сделать первым?",
+   why:"Всё сразу не получится. Мелкие правки (100 знаков, досье, «держится на месте») сделаем в любом случае.",
+   o:["Профили по вашей таблице и оценка только по ним","hh: добавление по ссылке и отклики в воронку","Поиск по фамилии и мелкие правки"],
+   press:"Почему именно это?", comment:true},
+  {s:"Главное", id:"other", type:"text", t:"Что ещё мешает работать в портале каждый день?",
+   why:"Чтобы следующий этап закрыл и то, о чём мы не спросили.", ph:"Свободный ответ"},
+];
+
+let state = load();
+let cur = Math.min(state.cur || 0, Q.length - 1);
+
+function load(){ try { return JSON.parse(localStorage.getItem(STORE)) || {answers:{}} } catch(e){ return {answers:{}} } }
+function save(){ state.cur = cur; try { localStorage.setItem(STORE, JSON.stringify(state)) } catch(e){} }
+function ans(id){ return state.answers[id] || (state.answers[id] = {}) }
+function el(tag, attrs, ...kids){ const n = document.createElement(tag); for (const [k,v] of Object.entries(attrs||{})) { if (v == null || v === false) continue; if (k.startsWith("on")) n.addEventListener(k.slice(2), v); else if (k === "text") n.textContent = v; else n.setAttribute(k, v === true ? "" : v) } for (const c of kids.flat()) if (c != null) n.append(c); return n }
+
+function answered(q){
+  const a = state.answers[q.id]; if (!a) return false;
+  if (q.type === "one") return !!(a.choice || (a.other||"").trim());
+  if (q.type === "many") return (a.choices||[]).length > 0 || !!(a.other||"").trim();
+  if (q.type === "text") return !!(a.text||"").trim();
+  if (q.type === "texts") return (a.texts||[]).some(t => (t||"").trim());
+  if (q.type === "map") return Object.values(a.map||{}).some(Boolean);
+  return false;
+}
+
+function render(){
+  const q = Q[cur], a = ans(q.id), box = document.getElementById("qbox");
+  document.getElementById("finish").hidden = true; box.hidden = false;
+  box.replaceChildren();
+  box.append(el("p",{class:"sec",text:q.s}), el("h2",{id:"qt",text:(cur+1)+". "+q.t}), el("p",{class:"why",text:"Зачем спрашиваю: "+q.why}));
+  if (q.type === "one" || q.type === "many") {
+    const opts = el("div",{class:"opts",role:q.type==="one"?"radiogroup":"group","aria-labelledby":"qt"});
+    q.o.forEach((o,i) => {
+      const id = q.id+"_"+i;
+      const checked = q.type==="one" ? a.choice === o : (a.choices||[]).includes(o);
+      const inp = el("input",{type:q.type==="one"?"radio":"checkbox",name:q.id,id,checked,onchange:()=>{
+        if (q.type==="one") a.choice = o;
+        else { let c = new Set(a.choices||[]); inp.checked ? c.add(o) : c.delete(o);
+          if (q.max && c.size > q.max) { c.delete(o); inp.checked = false; alert("Не больше "+q.max+". Снимите отметку с другого варианта."); }
+          a.choices = [...c] }
+        save(); meta() }});
+      opts.append(el("label",{class:"opt",for:id}, inp, el("span",{text:o})));
+    });
+    box.append(opts);
+    box.append(el("label",{class:"lbl",for:q.id+"_other",text:"Свой вариант"}),
+      el("input",{type:"text",id:q.id+"_other",value:a.other||"",placeholder:"Если ни один вариант не подходит",oninput:e=>{a.other=e.target.value;save();meta()}}));
+  }
+  if (q.type === "texts") q.fields.forEach((f,i) => {
+    a.texts = a.texts || [];
+    box.append(el("label",{class:"lbl",for:q.id+"_"+i,text:f}),
+      el("textarea",{id:q.id+"_"+i,oninput:e=>{a.texts[i]=e.target.value;save();meta()}}));
+    box.lastChild.value = a.texts[i] || "";
+  });
+  if (q.type === "map") {
+    a.map = a.map || {};
+    const g = el("div",{class:"map"});
+    PORTAL_STAGES.forEach((p,i) => {
+      const sel = el("select",{id:q.id+"_"+i,"aria-label":"Этап отчёта для «"+p+"»",onchange:e=>{a.map[p]=e.target.value;save();meta()}},
+        el("option",{value:"",text:"выберите…"}), REPORT_STAGES.map(r => el("option",{value:r,text:r})));
+      sel.value = a.map[p] || "";
+      g.append(el("label",{class:"pl",for:q.id+"_"+i,text:p}), sel);
+    });
+    box.append(g);
+  }
+  if (q.type === "text") {
+    const t = el("textarea",{id:q.id+"_t","aria-labelledby":"qt",placeholder:q.ph||"",oninput:e=>{a.text=e.target.value;save();meta()}});
+    t.value = a.text || ""; box.append(t);
+  }
+  if (q.press || q.comment) {
+    if (q.press) box.append(el("p",{class:"press",text:"Уточните: "+q.press}));
+    const c = el("textarea",{id:q.id+"_c","aria-label":q.press||"Комментарий",placeholder:q.press?"Ваш ответ":"Комментарий, если хочется пояснить",oninput:e=>{a.comment=e.target.value;save()}});
+    c.value = a.comment || ""; box.append(c);
+  }
+  meta(); save();
+  document.getElementById("qt").focus?.();
+}
+
+function meta(){
+  const n = Q.filter(answered).length;
+  document.getElementById("pos").textContent = "Вопрос "+(cur+1)+" из "+Q.length;
+  document.getElementById("done").textContent = "Отвечено: "+n;
+  document.getElementById("bar").style.width = (n/Q.length*100)+"%";
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").textContent = cur === Q.length-1 ? "Готово →" : "Дальше →";
+}
+
+function result(){
+  return {form:FORM, version:VERSION, filled_at:new Date().toISOString(),
+    respondent:(document.getElementById("who").value||"").trim(),
+    answers:Object.fromEntries(Q.map(q => [q.id, {question:q.t, ...(state.answers[q.id]||{})}]))};
+}
+
+function finish(){
+  const box = document.getElementById("finish"), missing = Q.map((q,i)=>[q,i]).filter(([q])=>!answered(q));
+  document.getElementById("qbox").hidden = true; box.hidden = false; box.replaceChildren();
+  box.append(el("h2",{text:"Почти всё"}));
+  if (missing.length) {
+    box.append(el("p",{text:"Без ответа "+missing.length+" из "+Q.length+". Можно отправить и так, но лучше ответить хотя бы коротко:"}));
+    box.append(el("ul",{class:"list"}, missing.map(([q,i]) => el("li",{}, el("a",{href:"#",onclick:e=>{e.preventDefault();cur=i;render()},text:(i+1)+". "+q.t})))));
+  } else box.append(el("p",{class:"ok",text:"На все вопросы есть ответ. Спасибо!"}));
+  if (!document.getElementById("who").value.trim()) box.append(el("p",{class:"hint",text:"Впишите, пожалуйста, имя вверху страницы."}));
+  box.append(el("p",{text:"Скачайте файл с ответами и пришлите его Вадиму. Если скачать не получается — скопируйте ответы и вставьте в письмо."}));
+  const json = JSON.stringify(result(), null, 2);
+  box.append(el("p",{}, el("button",{class:"main",type:"button",onclick:download,text:"Скачать ответы (.json)"}), " ",
+    el("button",{type:"button",onclick:()=>copy(json),text:"Скопировать ответы"})));
+  box.append(el("pre",{text:json}));
+}
+
+function download(){
+  const blob = new Blob([JSON.stringify(result(), null, 2)], {type:"application/json"});
+  const who = (document.getElementById("who").value||"ответы").trim().replace(/[^\p{L}\p{N}]+/gu,"_");
+  const a = el("a",{href:URL.createObjectURL(blob),download:"портал_"+who+"_"+new Date().toISOString().slice(0,10)+".json"});
+  document.body.append(a); a.click(); setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},500);
+}
+function copy(text){
+  (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(
+    ()=>alert("Ответы скопированы — вставьте их в письмо."),
+    ()=>{ const t = el("textarea",{}); t.value = text; document.body.append(t); t.select(); try{document.execCommand("copy");alert("Ответы скопированы — вставьте их в письмо.")}catch(e){alert("Не удалось скопировать — выделите текст в рамке и скопируйте вручную.")} t.remove() });
+}
+
+function listAll(){
+  const box = document.getElementById("finish");
+  document.getElementById("qbox").hidden = true; box.hidden = false; box.replaceChildren();
+  box.append(el("h2",{text:"Все вопросы"}),
+    el("ul",{class:"list"}, Q.map((q,i) => el("li",{}, el("a",{href:"#",onclick:e=>{e.preventDefault();cur=i;render()},text:(i+1)+". "+q.t}), answered(q)?" ✓":""))),
+    el("p",{}, el("button",{class:"main",type:"button",onclick:finish,text:"К отправке ответов"})));
+}
+
+document.getElementById("who").value = state.who || "";
+document.getElementById("who").addEventListener("input", e => { state.who = e.target.value; save() });
+document.getElementById("prev").addEventListener("click", () => { if (cur>0){cur--;render();scrollTo(0,0)} });
+document.getElementById("next").addEventListener("click", () => { if (cur<Q.length-1){cur++;render();scrollTo(0,0)} else finish() });
+document.getElementById("all").addEventListener("click", listAll);
+render();
+</script>
+</body>
+</html>
