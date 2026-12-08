@@ -279,11 +279,12 @@ def rescore_person(conn: psycopg.Connection, person_id: int, profiles: list[dict
     out = []
     for pr in profiles:
         s = scoring.score(person, scoring.Profile.from_row(pr), prm, **sem.kw(pr["id"]))
-        prev = one(conn, "SELECT score, profile_version FROM match WHERE person_id = %s AND role_profile_id = %s",
-                   (person_id, pr["id"]))
+        prev = one(conn, """SELECT score, profile_version, features ? '_no_core' AS no_core FROM match
+                            WHERE person_id = %s AND role_profile_id = %s""", (person_id, pr["id"]))
         t = scoring.template_explanation(s)
         text = "\n".join([t["why"], t["gap"], "Спросить: " + "; ".join(t["questions"])])
-        unchanged = prev and prev["score"] == s.score and prev["profile_version"] == pr["version"]
+        unchanged = (prev and prev["score"] == s.score and prev["profile_version"] == pr["version"]
+                     and prev["no_core"] == ("_no_core" in s.features))
         if not unchanged:
             run(conn, """
                 INSERT INTO match (person_id, role_profile_id, profile_version, score, features, explanation, model)
@@ -565,4 +566,45 @@ def rescore_profile(conn_factory: ConnFactory, role_profile_id: int, now: dateti
             break
         stats.skipped += len(obs)
         last = obs[-1]["id"]
+    return stats
+
+
+def rescore_all(conn_factory: ConnFactory, now: datetime | None = None) -> JobStats:
+    """hh-integration S10, один раз после выпуска: все люди по действующим версиям профилей; открытые сигналы,
+    чья должность теперь не засчитана (_no_core), — dismissed; итог — agent_change kind «rescore». Пачками."""
+    now = now or datetime.now(UTC)
+    stats = JobStats()
+    last = 0
+    while True:
+        with conn_factory() as conn:
+            profiles = current_profiles(conn)
+            ids = [r["id"] for r in rows(conn, "SELECT id FROM person WHERE id > %s ORDER BY id LIMIT %s",
+                                         (last, BATCH))]
+            for pid in ids:
+                stats.changed += sum("_no_core" in x["s"].features for x in rescore_person(conn, pid, profiles))
+        if not ids:
+            break
+        stats.seen += len(ids)
+        last = ids[-1]
+    with conn_factory() as conn:
+        from .hh_responses import agent_id  # hh_responses импортирует pipeline — импорт здесь, без цикла
+        dismissed = [r["id"] for r in rows(conn, """
+            UPDATE alert a SET state = 'dismissed', decided_at = %s, decided_by = %s
+            FROM role_profile rp
+            WHERE a.state = 'new' AND rp.id = a.role_profile_id AND EXISTS (
+                SELECT 1 FROM match m JOIN role_profile x ON x.id = m.role_profile_id
+                WHERE m.person_id = a.person_id AND x.code = rp.code AND m.features ? '_no_core'
+                  AND x.id IN (SELECT DISTINCT ON (y.code) y.id FROM role_profile y      -- действующие версии
+                               WHERE y.is_active AND y.approved_by IS NOT NULL AND y.approved_at IS NOT NULL
+                               ORDER BY y.code, y.approved_at DESC, y.id DESC))
+            RETURNING a.id""", (now, agent_id(conn)))]
+        prm = params(conn)
+        run(conn, """INSERT INTO agent_change (kind, before, after, applied_at, note)
+                     VALUES ('rescore', NULL, %s, %s, %s)""",
+            (j({"rule": "_no_core", "core_title_min": prm.core_title_min, "persons": stats.seen,
+                "no_core": stats.changed, "dismissed": len(dismissed)}), now,
+             f"Переоценка всех людей: без совпадения навыков и названия должность не засчитана "
+             f"(порог названия {prm.core_title_min:g}); людей {stats.seen}, не засчитано пар {stats.changed}, "
+             f"закрыто сигналов {len(dismissed)}"))
+    stats.extra = {"dismissed": len(dismissed), "no_core": stats.changed}
     return stats

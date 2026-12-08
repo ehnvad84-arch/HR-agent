@@ -25,11 +25,12 @@ def _visible(conn, sc: scope.Scope, person_id: int) -> None:
         raise HTTPException(404, NOT_FOUND)
 
 
-def _read(person_id: int, us: tuple, conn_factory: ConnFactory, full: bool) -> dict:
+def _read(person_id: int, us: tuple, conn_factory: ConnFactory, full: bool,
+          role_profile_id: int | None = None) -> dict:
     user, sc = us
     with conn_factory() as conn:
         _visible(conn, sc, person_id)
-        d = views.dossier(conn, person_id, full=full)
+        d = views.dossier(conn, person_id, full=full, role_profile_id=role_profile_id)
         if d is None:
             raise HTTPException(404, NOT_FOUND)
         if not sc.all:   # просмотр досье вне отдела персонала — всегда в журнал (security.md, M7)
@@ -46,8 +47,10 @@ def person(person_id: int, us: Scoped, conn_factory: Annotated[ConnFactory, Depe
 
 
 @router.get("/api/person/{person_id}/dossier")
-def dossier(person_id: int, us: Scoped, conn_factory: Annotated[ConnFactory, Depends(get_conn_factory)]):
-    return _read(person_id, us, conn_factory, full=True)
+def dossier(person_id: int, us: Scoped, conn_factory: Annotated[ConnFactory, Depends(get_conn_factory)],
+            role_profile_id: int | None = None):
+    """hh-integration S10: role_profile_id — должность, откуда открыли досье → focus."""
+    return _read(person_id, us, conn_factory, full=True, role_profile_id=role_profile_id)
 
 
 @router.get("/api/person/{person_id}/photo")

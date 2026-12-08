@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 import psycopg
 
-from .db import rows, setting
+from .db import one, rows, setting
 
 # Граница «сегодня и завтра» — по московскому времени: рабочее место в одной таймзоне
 TZ = "Europe/Moscow"
@@ -63,6 +63,17 @@ def _paused_codes(conn: psycopg.Connection) -> set[str]:
     return set(_paused(conn))
 
 
+def _signal_focus(signals: list[dict]) -> None:
+    """hh-integration S10: досье из сигнала открывается по должности сигнала, у человека с сигналами по
+    нескольким должностям — по той, где match.score больше (список уже отсортирован по баллу)."""
+    best: dict[int, int | None] = {}
+    for r in signals:
+        if r["role_profile_id"] is not None and best.get(r["person_id"]) is None:
+            best[r["person_id"]] = r["role_profile_id"]
+    for r in signals:
+        r["focus_role_profile_id"] = best.get(r["person_id"])
+
+
 def today(conn: psycopg.Connection, now: datetime) -> dict:
     """S4, S5, S36, S37: сигналы, подтверждения, зависшие, встречи на сегодня и завтра."""
     limit = int(setting(conn, "daily_cards_limit", 12))
@@ -113,6 +124,7 @@ def today(conn: psycopg.Connection, now: datetime) -> dict:
         WHERE i.scheduled_at >= (%s::timestamp AT TIME ZONE %s) AND i.scheduled_at < (%s::timestamp AT TIME ZONE %s)
           AND i.result IS NULL
         ORDER BY i.scheduled_at""", (day0, TZ, day0 + timedelta(days=2), TZ))
+    _signal_focus(signals)
     people = cards(conn, [r["person_id"] for r in signals + actions + stalled + meetings])
     for r in signals + actions + stalled + meetings:
         r.update(_card(people.get(r["person_id"])))
@@ -143,6 +155,7 @@ def manager_today(conn: psycopg.Connection, sc, now: datetime) -> dict:
         LIMIT %s""", (list(sc.codes), sorted(_paused_codes(conn)), limit))
     floor = int(setting(conn, "watch_threshold", 60))
     vacancies = rows(conn, _MANAGER_VACANCIES.replace("(CURRENT)", f"({CURRENT})"), (floor, list(sc.vacancies)))
+    _signal_focus(signals)
     people = cards(conn, [r["person_id"] for r in signals])
     for r in signals:
         r.update(_card(people.get(r["person_id"])))
@@ -155,6 +168,8 @@ def for_manager(d: dict, sc) -> dict:
     почта и ссылки скрыты — через них выходят на человека в обход отдела персонала."""
     from .learning import strip_contacts
     d["matches"] = [m for m in d["matches"] if sc.code_ok(m["role_code"])]
+    if d.get("focus") and not sc.code_ok(d["focus"]["role_code"]):
+        d["focus"] = None
     for o in d["observations"]:
         o.pop("url", None)
         if o.get("about"):
@@ -180,16 +195,37 @@ def _experience(raw: dict) -> list[dict]:
     return out
 
 
-def dossier(conn: psycopg.Connection, person_id: int, full: bool = True) -> dict | None:
-    """S6: карточка, баллы с разбором, резюме по источникам; full — ещё версии, следы в сети, решения."""
+_MATCHES = """
+    SELECT m.role_profile_id, rp.title AS role_title, rp.code AS role_code, m.profile_version, m.score,
+           m.features, m.explanation, m.model, m.scored_at
+    FROM match m JOIN role_profile rp ON rp.id = m.role_profile_id
+    WHERE m.person_id = %s AND rp.id IN (CURRENT)"""
+
+
+def _focus(conn: psycopg.Connection, person_id: int, role_profile_id: int) -> dict | None:
+    """hh-integration S10: должность из адреса — по действующей версии её кода, даже не засчитанная."""
+    rp = one(conn, """SELECT x.id, x.title, x.code FROM role_profile r
+                      JOIN role_profile x ON x.code = r.code AND x.id IN (CURRENT) WHERE r.id = %s""".replace(
+        "(CURRENT)", f"({CURRENT})"), (role_profile_id,))
+    if not rp:
+        return None
+    m = one(conn, _MATCHES.replace("(CURRENT)", f"({CURRENT})") + " AND rp.id = %s", (person_id, rp["id"]))
+    m = m or {"role_profile_id": rp["id"], "role_title": rp["title"], "role_code": rp["code"], "profile_version": None,
+              "score": None, "features": {}, "explanation": None, "model": None, "scored_at": None}
+    m["counted"] = m["score"] is not None and "_no_core" not in m["features"]
+    return m
+
+
+def dossier(conn: psycopg.Connection, person_id: int, full: bool = True,
+            role_profile_id: int | None = None) -> dict | None:
+    """S6: карточка, баллы с разбором, резюме по источникам; full — ещё версии, следы в сети, решения.
+    hh-integration S10: баллы — только действующих версий профилей и засчитанные; role_profile_id — должность,
+    откуда открыли (focus, counted=false у не засчитанной)."""
     card = cards(conn, [person_id]).get(person_id)
     if not card:
         return None
-    matches = rows(conn, """
-        SELECT m.role_profile_id, rp.title AS role_title, rp.code AS role_code, m.profile_version, m.score,
-               m.features, m.explanation, m.model, m.scored_at
-        FROM match m JOIN role_profile rp ON rp.id = m.role_profile_id
-        WHERE m.person_id = %s ORDER BY m.score DESC""", (person_id,))
+    matches = rows(conn, _MATCHES.replace("(CURRENT)", f"({CURRENT})")
+                   + " AND NOT m.features ? '_no_core' ORDER BY m.score DESC", (person_id,))
     obs = rows(conn, """
         SELECT o.id, s.code AS source, s.title AS source_title, o.url, o.title, o.city, o.employer_current,
                o.employers, o.skills, o.exp_years, o.avg_tenure_months, o.salary_expect, o.relocation_ready,
@@ -210,7 +246,8 @@ def dossier(conn: psycopg.Connection, person_id: int, full: bool = True) -> dict
             SELECT c.id, c.status::text AS status, c.created_at, c.last_contact_at,
                    EXISTS (SELECT 1 FROM contact k WHERE k.candidate_id = c.id) AS contact_opened
             FROM candidate c WHERE c.id = %s""", (card["candidate_id"],))[0]
-    out = {"person": card, "matches": matches, "observations": obs, "events": events, "candidate": cand}
+    out = {"person": card, "matches": matches, "observations": obs, "events": events, "candidate": cand,
+           "focus": _focus(conn, person_id, role_profile_id) if role_profile_id else None}
     if full:
         out["versions"] = rows(conn, """
             SELECT v.observation_id, v.captured_at, v.diff FROM obs_version v

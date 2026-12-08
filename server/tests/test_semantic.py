@@ -89,8 +89,14 @@ def match_of(conn, external_id):
 
 # ------------------------------------------------------------------ чистая функция балла
 
+def no_core_off(conn):
+    """hh-integration S10 обнуляет резюме без ключей и без названия при любых весах; признак «по смыслу»
+    проверяем с выключенным правилом (core_title_min = 0)."""
+    db.run(conn, "UPDATE settings SET value = '0' WHERE key = 'core_title_min'")
+
+
 def test_s07_semantic_feature_label_and_weight():
-    p, prm = person_of(other_words()), scoring.Params()
+    p, prm = person_of(other_words()), scoring.Params(core_title_min=0)
     s = scoring.score(p, engineer(), prm, semantic=COS)
     f = s.features["semantic"]
     assert f["label"] == "Близость по смыслу" and f["detail"] == "близко к профилю по смыслу: 82 %"
@@ -130,20 +136,32 @@ def test_s07_weight_from_profile_and_zero_turns_off():
 # ------------------------------------------------------------------ вход в базу через hh
 
 def test_s07_close_resume_without_keywords_enters_base(conn, conn_factory, clock, bge):
+    no_core_off(conn)
     pr = profile(conn)
     assert search.embed_profile(conn_factory, pr["id"], now=clock.now())
     fake = FakeHH(items=[other_words("g1"), other_words("g2"), hh_item(id="strong")])
     st = crawl(conn_factory, fake, clock)
     assert st.persons == 3
     m = match_of(conn, "g1")
-    assert m["score"] >= 60 > scoring.score(person_of(other_words()), engineer(), scoring.Params()).score
+    off = scoring.Params(core_title_min=0)
+    assert m["score"] >= 60 > scoring.score(person_of(other_words()), engineer(), off).score
     assert m["features"]["semantic"]["detail"] == "близко к профилю по смыслу: 82 %"
     assert db.val(conn, """SELECT embed_model FROM person_embedding e JOIN observation o ON o.person_id = e.person_id
                            WHERE o.external_id = 'g1'""") == "BAAI/bge-m3"
     assert len(bge.resume_calls()) <= len(fake.full_fetches), "вызовов bge-m3 при входе — не больше полных резюме"
 
 
+def test_s10_close_by_meaning_without_keys_and_title_not_counted(conn, conn_factory, clock, bge):
+    """hh-integration S10: близость по смыслу без единого ключа и без названия не засчитывается."""
+    s = scoring.score(person_of(other_words()), engineer(), scoring.Params(), semantic=COS)
+    assert s.score == 0 and "_no_core" in s.features
+    pr = profile(conn)
+    search.embed_profile(conn_factory, pr["id"], now=clock.now())
+    assert crawl(conn_factory, FakeHH(items=[other_words("g1"), hh_item(id="strong")]), clock).persons == 1
+
+
 def test_s07_rescore_profile_and_alerts_keep_semantic(conn, conn_factory, clock, bge):
+    no_core_off(conn)
     pr = profile(conn)
     search.embed_profile(conn_factory, pr["id"], now=clock.now())
     crawl(conn_factory, FakeHH(items=[other_words("g1")]), clock)

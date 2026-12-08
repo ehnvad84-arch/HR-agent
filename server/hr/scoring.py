@@ -48,6 +48,7 @@ class Params:
     semantic_weight: int = 15          # semantic_weight_default
     sim_floor: float = 0.40            # semantic_sim_floor
     sim_full: float = 0.75             # semantic_sim_full
+    core_title_min: float = 0.5        # hh-integration S10: без ключей и с названием ниже — не засчитан
 
     @classmethod
     def load(cls, get: Callable[[str, Any], Any]) -> Params:
@@ -57,7 +58,8 @@ class Params:
                    local_cities={c.lower() for c in get("local_area_cities", ["краснодар"])},
                    semantic_weight=int(get("semantic_weight_default", 15)),
                    sim_floor=float(get("semantic_sim_floor", 0.40)),
-                   sim_full=float(get("semantic_sim_full", 0.75)))
+                   sim_full=float(get("semantic_sim_full", 0.75)),
+                   core_title_min=float(get("core_title_min", 0.5)))
 
 
 @dataclass
@@ -236,9 +238,7 @@ def _f_exp(person: Person, profile: Profile) -> tuple[float, str]:
     return min(person.exp_years / (float(target) + 2), 1.0), detail
 
 
-def _f_keywords(profile: Profile, hay: str) -> tuple[float, str]:
-    if not profile.keywords:
-        return 0.5, "ключевые слова в профиле не заданы"
+def _found_keywords(profile: Profile, hay: str) -> list[str]:
     found = []
     for k in dict.fromkeys(profile.keywords):
         if phrase_found(k, hay):
@@ -247,6 +247,13 @@ def _f_keywords(profile: Profile, hay: str) -> tuple[float, str]:
         syn = next((t for t in profile.synonyms.get(norm_keyword(k), []) if synonym_found(t, hay)), None)
         if syn:
             found.append(f"{k} ≈ {syn}")
+    return found
+
+
+def _f_keywords(profile: Profile, hay: str) -> tuple[float, str]:
+    if not profile.keywords:
+        return 0.5, "ключевые слова в профиле не заданы"
+    found = _found_keywords(profile, hay)
     need = max(3, (len(profile.keywords) + 1) // 2)
     return min(len(found) / need, 1.0), (", ".join(found[:6]) if found else "совпадений нет")
 
@@ -392,7 +399,18 @@ def score(person: Person, profile: Profile, params: Params, partial: bool = Fals
     if penalty:
         features["_penalty"] = {"label": "Обязательные требования", "points": -penalty, "max": 0,
                                 "detail": "; ".join(broken + missing)[:300]}
+    if not partial and no_core(person, profile, params, hay):
+        value = 0
+        features["_no_core"] = {"label": "Не засчитано", "points": 0, "max": 0,
+                                "detail": "не совпали ни ключевые навыки, ни название должности"}
     return Score(value, features, missing, broken, stops, use_defaults)
+
+
+def no_core(person: Person, profile: Profile, params: Params, hay: str | None = None) -> bool:
+    """hh-integration S10: ни одного ключа профиля (с синонимами) и название ниже core_title_min — при любых
+    весах. Профиль без ключей — совпадение только по названию."""
+    hay = person.haystack() if hay is None else hay
+    return not _found_keywords(profile, hay) and _f_title(person, profile)[0] < params.core_title_min
 
 
 def template_explanation(s: Score) -> dict:
@@ -408,6 +426,8 @@ def template_explanation(s: Score) -> dict:
         gap.append("не выполнено: " + ", ".join(s.must_broken[:3]))
     if s.stop_hit:
         gap.append("стоп-фактор: " + ", ".join(s.stop_hit))
+    if "_no_core" in s.features:
+        gap.append("не засчитано: " + s.features["_no_core"]["detail"])
     questions = [f"Расскажите подробнее: {m[:1].lower()}{m[1:]}?" for m in s.must_missing[:2]]
     labels = {f["label"] for f in weak}
     if FEATURE_LABELS["salary"] in labels:

@@ -125,3 +125,41 @@ def test_partial_view_keywords_neutral_until_full_resume():
     assert f["points"] == round(f["max"] / 2) and "полном резюме" in f["detail"]
     assert score(engineer(), profile(), P, partial=True).features["keywords"]["points"] == \
         score(engineer(), profile(), P).features["keywords"]["points"], "найденное не урезается"
+
+
+def accountant(**kw) -> Person:
+    base = dict(title="Главный бухгалтер", positions=["Бухгалтер"], skills=["1С", "НДС", "отчётность"],
+                employers=["ООО Ромашка"])
+    return engineer(**{**base, **kw})
+
+
+def test_s10_no_keys_and_no_title_scores_zero_at_any_weights():
+    """hh-integration S10: ни одного ключа и название ниже core_title_min — балл 0 и признак _no_core."""
+    for w in ({"geo": 50, "salary": 50}, {"exp_years": 20, "keywords": 25, "title_match": 15, "geo": 40}, {}):
+        s = score(accountant(), profile(weights=w), P)
+        assert s.score == 0 and "_no_core" in s.features, w
+        f = s.features["_no_core"]
+        assert f["points"] == 0 and f["max"] == 0 and "не совпали" in f["detail"]
+
+
+def test_s10_one_key_or_title_is_enough():
+    by_key = score(accountant(skills=["1С", "Altium"]), profile(), P)
+    assert by_key.score > 0 and "_no_core" not in by_key.features
+    by_title = score(engineer(skills=["1С"]), profile(), P)
+    assert by_title.score > 0 and "_no_core" not in by_title.features
+
+
+def test_s10_core_title_min_from_settings():
+    weak_title = engineer(title="Инженер", positions=[], skills=["1С"])
+    ratio = score(weak_title, profile(), P).features["title_match"]["points"] / 15
+    assert 0 < ratio < 1
+    strict = Params(core_title_min=1.0)
+    assert "_no_core" in score(weak_title, profile(), strict).features
+    assert "_no_core" not in score(weak_title, profile(), Params(core_title_min=0.0)).features
+    assert Params.load(lambda k, d: {"core_title_min": 0.7}.get(k, d)).core_title_min == 0.7
+
+
+def test_s10_partial_view_not_cut():
+    """Выдача поиска (partial) — только для решения о полном резюме: правило S10 к ней не применяется."""
+    s = score(accountant(), profile(), P, partial=True)
+    assert "_no_core" not in s.features and s.score > 0
