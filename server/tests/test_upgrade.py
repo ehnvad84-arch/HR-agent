@@ -1,4 +1,4 @@
-"""one-step-upgrade S1, S2, S9, S10: scripts/upgrade.sh на временном репозитории с тегами v1.0.0…v1.4.1.
+"""one-step-upgrade S1, S2, S5, S9, S10: scripts/upgrade.sh на временном репозитории с тегами v1.0.0…v1.4.1.
 
 Система не меняется: docker, systemctl, curl (кроме file://), trivy, tmux, ss и sudo — подменённые первыми в PATH,
 HOME — временный; hr.cli — подменённый python; update.sh в тегах — заглушка с заданным выходом. Каждый вызов
@@ -132,8 +132,9 @@ BACKUP_DIR="{backup}"
                 "CALLS": str(calls), "LANG": "C.UTF-8", **GIT_ENV, **env}
 
     def run(*args, script=SCRIPTS / "upgrade.sh", input=None, **env):
+        # stdin — не терминал, даже если pytest запущен из терминала
         p = subprocess.run(["bash", str(script), *args], cwd=root, env=env_of(env), capture_output=True, text=True,
-                           input=input, timeout=60)
+                           input=input if input is not None else "", timeout=60)
         return p.returncode, p.stdout + p.stderr
 
     def head():
@@ -375,7 +376,7 @@ def test_s10_tmux_runs_inner_without_lock_conflict(up):
 
 
 def test_s10_yes_tmux_without_question(up):
-    code, out = _pty(up, ["--yes"])
+    code, out = _pty(up, ["--yes"], [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", ""), ("LLM_MODEL [", "")])
     assert code == 3, out
     assert "Запустить в tmux" not in out
     tm = [line for line in _calls(up).splitlines() if line.startswith("tmux ")]
@@ -418,3 +419,113 @@ def test_s10_hangup_at_question_goes_to_log(up):
     log = (up.backup / "upgrade.log").read_text(encoding="utf-8")
     assert "обрыв SSH" in log and "Отменено" in log
     _unchanged(up)
+
+
+# --- S5: строки .env. Вопросы — только в терминале; TMUX задан, чтобы не было вопроса о tmux
+ENV_ALL_BUT = {n: "".join(line + "\n" for line in ENV_FULL.splitlines() if not line.startswith(n + "="))
+               for n in ("DATABASE_URL", "LLM_MODEL", "LLM_BASE_URL", "EMBED_BASE_URL")}
+
+
+def _env_pty(up, answers, env_text=None, **env):
+    if env_text is not None:
+        (up.root / "server/.env").write_text(env_text, encoding="utf-8")
+    return _pty(up, ["--yes"], answers, TMUX="уже внутри", **env)
+
+
+def _env(up):
+    return (up.root / "server/.env").read_text(encoding="utf-8")
+
+
+def _report(up):
+    reports = sorted(up.backup.glob("upgrade-*.txt"))
+    return reports[-1].read_text(encoding="utf-8")
+
+
+def test_s5_enter_takes_default_and_skips_names_without_one(up):
+    code, out = _env_pty(up, [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", ""), ("LLM_MODEL [", ""),
+                              ("EMBED_BASE_URL [", ""), ("EMBED_MODEL [", "")], TEI_UP="1")
+    assert code == 3, out
+    assert "EMBED_MODEL [BAAI/bge-m3]: " in out and "# эмбеддинги" in out
+    assert "EMBED_BASE_URL [http://127.0.0.1:8081/v1]: " in out
+    assert _env(up) == ENV_OLD + ("LLM_BASE_URL='http://10.20.10.6:11434/v1'\nLLM_MODEL='t-lite:2.1'\n"
+                                  "EMBED_BASE_URL='http://127.0.0.1:8081/v1'\nEMBED_MODEL='BAAI/bge-m3'\n")
+    assert (up.root / "server/.env").stat().st_mode & 0o777 == 0o600
+    report = _report(up)
+    assert "руками 7.3: LLM_API_KEY" in report
+    assert "LLM_MODEL" in report.split("осталось руками")[0], "дописанные имена — в «сделано»"
+    assert "t-lite" not in report and "10.20.10.6" not in report, "значения в отчёт не пишутся"
+    assert "метка-секрет" not in out + report + _calls(up)
+
+
+def test_s5_present_empty_line_not_asked(up):
+    code, out = _env_pty(up, [("LLM_BASE_URL [", ""), ("LLM_MODEL [", "")], ENV_OLD + "LLM_API_KEY=\n")
+    assert "LLM_API_KEY (секрет" not in out and "LLM_MODEL [" in out, out
+    assert "руками 7.3: LLM_API_KEY" not in _report(up)
+    assert _env(up).startswith(ENV_OLD + "LLM_API_KEY=\n")
+
+
+def test_s5_secret_and_database_url_not_echoed(up):
+    env_text = "".join(line + "\n" for line in ENV_FULL.splitlines()
+                       if not line.startswith(("DATABASE_URL=", "SECRETS_KEY=")))
+    code, out = _env_pty(up, [("DATABASE_URL (секрет", "postgresql://ruware:метка-секрет@127.0.0.1/ruware_hr"),
+                              ("SECRETS_KEY (секрет", "метка-секрет-2")], env_text)
+    assert "DATABASE_URL (секрет" in out and "SECRETS_KEY (секрет" in out, out
+    assert out.count("DATABASE_URL (секрет") == 1, "другие *_URL проверку http(s):// не проходят"
+    assert "метка-секрет" not in out
+    assert "метка-секрет" not in _report(up) and "метка-секрет" not in _calls(up)
+    assert _env(up) == env_text + ("DATABASE_URL='postgresql://ruware:метка-секрет@127.0.0.1/ruware_hr'\n"
+                                   "SECRETS_KEY='метка-секрет-2'\n")
+
+
+@pytest.mark.parametrize("name", ["EMBED_BASE_URL", "LLM_BASE_URL"])
+def test_s5_base_url_only_http(up, name):
+    code, out = _env_pty(up, [(f"{name} [", "10.0.0.1:8081/v1"), (f"{name} [", "ftp://10.0.0.1/v1"),
+                              (f"{name} [", "https://10.0.0.1:8081/v1")], ENV_ALL_BUT[name], TEI_UP="1")
+    assert out.count(f"{name} [") == 3, out
+    assert "http:// или https://" in out
+    assert _env(up) == ENV_ALL_BUT[name] + f"{name}='https://10.0.0.1:8081/v1'\n"
+
+
+@pytest.mark.parametrize("bad", ["a'b", "a\\b", "a\x16\rb"], ids=["quote", "backslash", "newline"])
+def test_s5_bad_chars_ask_again(up, bad):
+    code, out = _env_pty(up, [("LLM_MODEL [", bad), ("LLM_MODEL [", "qwen-2")], ENV_ALL_BUT["LLM_MODEL"])
+    assert out.count("LLM_MODEL [") == 2, out
+    assert _env(up) == ENV_ALL_BUT["LLM_MODEL"] + "LLM_MODEL='qwen-2'\n"
+
+
+def test_s5_value_not_executed(up, tmp_path):
+    code, out = _env_pty(up, [("LLM_MODEL [", "'; touch x; '"), ("LLM_MODEL [", "$(touch x)")],
+                         ENV_ALL_BUT["LLM_MODEL"])
+    assert out.count("LLM_MODEL [") == 2, out
+    assert _env(up) == ENV_ALL_BUT["LLM_MODEL"] + "LLM_MODEL='$(touch x)'\n"
+    subprocess.run(["bash", "-c", "set -a; . ./.env; set +a; [ \"$LLM_MODEL\" = '$(touch x)' ]"],
+                   cwd=up.root / "server", check=True)
+    assert not [p for p in tmp_path.rglob("x")], "значение не исполнилось"
+
+
+def test_s5_no_terminal_left_manual(up):
+    code, out = up("--yes", TEI_UP="1")
+    assert code == 3, out
+    assert _env(up) == ENV_OLD
+    report = _report(up)
+    for name in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "EMBED_BASE_URL", "EMBED_MODEL"):
+        assert f"руками 7.3: {name}" in report
+    assert "нет терминала" in report
+
+
+def test_s5_embed_not_asked_without_service(up):
+    code, out = _env_pty(up, [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", ""), ("LLM_MODEL [", "")])
+    assert "EMBED_BASE_URL [" not in out and "EMBED_MODEL [" not in out, out
+    assert "EMBED_" not in _env(up)
+    assert "руками 7.3: EMBED_MODEL" in _report(up)
+
+
+def test_s5_second_run_asks_nothing(up):
+    _env_pty(up, [("LLM_BASE_URL [", ""), ("LLM_API_KEY (секрет", "ollama"), ("LLM_MODEL [", ""),
+                  ("EMBED_BASE_URL [", ""), ("EMBED_MODEL [", "")], TEI_UP="1")
+    first = _env(up)
+    code, out = _env_pty(up, [], TEI_UP="1")
+    for name in ("LLM_BASE_URL [", "LLM_API_KEY (секрет", "LLM_MODEL [", "EMBED_BASE_URL [", "EMBED_MODEL ["):
+        assert name not in out, out
+    assert "строки server/.env: уже сделано" in out
+    assert _env(up) == first

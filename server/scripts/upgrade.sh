@@ -227,9 +227,90 @@ step_status() {
 # Отчёт: сделано / уже сделано / проверено / осталось руками (раздел)
 DONE=(); ALREADY=(); CHECKED=(); MANUAL=()
 left() { MANUAL+=("руками $1: $2"); }
+
+# --- Шаг env (S5): недостающие имена из .env.example цели — вопросом по одному; значения только в файл,
+# на экран, в отчёт и в журнал не выводятся. Умолчания — раздел 7.3; EMBED_BASE_URL — у ответившей службы (S4)
+declare -A ENV_DEFAULTS=([EMBED_MODEL]=BAAI/bge-m3 [EMBED_TIMEOUT_S]=60 [LLM_BASE_URL]=http://10.20.10.6:11434/v1
+  [LLM_MODEL]=t-lite:2.1)
+ENV_CHANGED=""
+env_secret() { case "$1" in DATABASE_URL|*KEY*|*SECRET*|*TOKEN*|*PASSWORD*) return 0 ;; esac; return 1; }
+env_bad() {  # $1 имя, $2 значение; годно — пусто, иначе причина. Значение пишется в одинарных кавычках
+  case "$2" in
+    *"'"*|*\\*) printf '%s' "нельзя знаков ' и \\" ;;
+    *[[:cntrl:]]*) printf 'нельзя переводов строки и управляющих знаков' ;;
+    *) case "$1" in
+         EMBED_BASE_URL|LLM_BASE_URL) [[ "$2" =~ ^https?://[^[:space:]]+$ ]] || printf 'нужен адрес http:// или https://' ;;
+       esac ;;
+  esac
+}
+env_append() {  # атомарно: копия .env + строка ИМЯ='значение' → 600 → поверх; прежние строки байт в байт
+  local tmp
+  tmp="$(mktemp "$(dirname "$ENV_FILE")/.env.upgrade.XXXXXX")"
+  if [ -f "$ENV_FILE" ]; then
+    cat "$ENV_FILE" >"$tmp"
+    [ ! -s "$tmp" ] || [ -z "$(tail -c 1 "$tmp")" ] || printf '\n' >>"$tmp"
+  fi
+  printf "%s='%s'\n" "$1" "$2" >>"$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$ENV_FILE"
+}
+do_env() {
+  local line n hint="" tei_ok="" dflt val why secret got
+  local -A HINT=()
+  local -a wrote=()
+  # подсказка — ближайший комментарий над переменной в .env.example
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" =~ ^[[:space:]]*#(.*)$ ]]; then
+      hint="${BASH_REMATCH[1]}"
+      hint="${hint#"${hint%%[![:space:]#-]*}"}"
+    elif [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]]; then
+      HINT[${BASH_REMATCH[2]}]="$hint"
+    fi
+  done < <(git show "$LATEST:.env.example" 2>/dev/null || true)
+  ! tei_up "$(tei_url)" || tei_ok=1
+  # имена — с fd 3: stdin остаётся терминалом для ответов
+  while IFS= read -r -u 3 n; do
+    if [[ "$n" == EMBED_* ]] && [ -z "$tei_ok" ]; then
+      left 7.3 "$n — после службы bge-m3 (7.1), поиск по смыслу пока выключен"; continue
+    fi
+    if [ -n "$TTY_GONE" ] || [ ! -t 0 ]; then left 7.3 "$n — нет терминала, допишите строку руками"; continue; fi
+    secret=""; dflt=""
+    if env_secret "$n"; then secret=1
+    elif [ "$n" = EMBED_BASE_URL ]; then dflt="http://127.0.0.1:$TEI_PORT/v1"
+    else dflt="${ENV_DEFAULTS[$n]-}"
+    fi
+    [ -z "${HINT[$n]-}" ] || printf '# %s\n' "${HINT[$n]}"
+    while :; do
+      val=""
+      if [ -n "$secret" ]; then
+        got=0; read -rs -p "$n (секрет, ввод не отображается; Enter — пропустить): " val || got=$?
+        echo
+      elif [ -n "$dflt" ]; then
+        got=0; read -r -p "$n [$dflt]: " val || got=$?
+      else
+        got=0; read -r -p "$n (Enter — пропустить): " val || got=$?
+      fi
+      if [ "$got" != 0 ] || [ -n "$TTY_GONE" ]; then
+        left 7.3 "$n — нет ответа, допишите строку руками"; break
+      fi
+      val="${val:-$dflt}"
+      [ -n "$val" ] || { left 7.3 "$n"; break; }
+      why="$(env_bad "$n" "$val")"
+      [ -z "$why" ] || { echo "  не подходит: $why — ещё раз"; continue; }
+      env_append "$n" "$val"
+      wrote+=("$n"); ENV_CHANGED=1
+      break
+    done
+  done 3< <(env_missing)
+  [ "${#wrote[@]}" = 0 ] || DONE+=("строки server/.env: дописаны ${wrote[*]}")
+}
+
 # Действия шагов. Пока шаг не умеет сам — «осталось руками» с разделом инструкции
 do_step() {  # $1 шаг, $2 раздел, $3 что
-  left "$2" "$3"
+  case "$1" in
+    env) do_env ;;
+    *) left "$2" "$3" ;;
+  esac
 }
 
 label() {
