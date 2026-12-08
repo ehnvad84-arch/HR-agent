@@ -365,9 +365,11 @@ def test_s9_github_unavailable(up):
     _unchanged(up)
 
 
-@pytest.mark.parametrize("what", ["root", "env", "backup"])
+@pytest.mark.parametrize("what", ["root", "server", "env", "backup"])
 def test_s9_no_write_access_refused_before_changes(up, what):
-    target = {"root": up.root, "env": up.root / "server/.env", "backup": up.backup}[what]
+    """server/ закрыт, а файл .env открыт (m1): временные файлы шагов .env и update.conf — в server/."""
+    target = {"root": up.root, "server": up.root / "server", "env": up.root / "server/.env",
+              "backup": up.backup}[what]
     if what == "backup":
         up.backup.mkdir()
     mode = target.stat().st_mode & 0o777
@@ -1030,6 +1032,24 @@ def test_s7_no_sample_manual_timers_unchanged(up):
     assert not _units(up).exists() or not list(_units(up).glob("ruware-reembed-night.*"))
     assert up.conf.read_text(encoding="utf-8") == conf_before
     assert not (up.backup / "update.conf.bak").exists()
+
+
+def test_s7_units_dir_not_writable_manual_report_written(up):
+    """m1: нет записи в ~/.config/systemd/user — «руками 7.4», шаги и отчёт идут дальше (не обрыв set -e)."""
+    _at_latest(up)
+    _sample(up)
+    _units(up).chmod(0o555)
+    try:
+        code, out = up("--yes", TEI_UP="1", JOB_DONE_RC="0")
+    finally:
+        _units(up).chmod(0o755)
+    assert code == 3, out
+    report = _report(up)
+    assert re.search(r"руками 7\.4: таймер ночного пересчёта векторов \(ruware-reembed-night\.timer\): нет записи в "
+                     + re.escape(str(_units(up))), report), report
+    assert "руками 9.3: таймер опроса откликов hh" in report
+    assert " enable " not in _calls(up) and "hr.cli job-record upgrade --stats" in _calls(up)
+    assert sorted(p.name for p in _units(up).iterdir()) == ["ruware-hh-daily.service"]
 
 
 def test_s7_no_timers_line_manual(up):

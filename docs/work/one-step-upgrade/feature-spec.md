@@ -80,7 +80,8 @@ PRD: — (инструмент админа; AD-8, `ОБНОВЛЕНИЕ_пор�
 **Запуск (S1, S2, S9, S10).** Порядок: ключи → корень и `update.conf` → проверка записи → `fetch`, `LATEST`/`CUR` →
 повтор из тега → tmux → замок → план. Ключ один — `--yes`, иное — выход 2. Корень и `update.conf` (есть, права без
 записи другим) — как `update.sh:17-47`; нет — выход 2 и раздел 2.6. До любых изменений — запись в `ROOT`,
-`server/.env` и `BACKUP_DIR` (`test -w`); нет — причина и выход 1. Замок `flock -n` на `$BACKUP_DIR/.upgrade.lock`
+`server/` (временные файлы `.env` и `update.conf`), `server/.env` и `BACKUP_DIR` (`test -w`); нет — причина и выход 1;
+нет записи в `~/.config/systemd/user` — таймеры «руками 7.4», отчёт пишется (ревью m1). Замок `flock -n` на `$BACKUP_DIR/.upgrade.lock`
 (fd 8) — после решения о tmux, иначе внутренний запуск упёрся бы в замок внешнего; внешним
 командам — `8>&-`; занят — отказ с подсказкой `tmux attach -t ruware-upgrade`. `.lock` остаётся у
 `update.sh`/`rollback.sh`. `git fetch --tags origin` (ConnectTimeout 20 с, `update.sh:20`): провал —

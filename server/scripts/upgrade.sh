@@ -92,7 +92,8 @@ writable() {
   while [ ! -e "$p" ]; do p="$(dirname "$p")"; done
   [ -w "$p" ]
 }
-for p in "$ROOT" "$ENV_FILE" "$BACKUP_DIR"; do
+# server/ и каталог .env — временные файлы атомарной записи .env и update.conf (mktemp рядом с файлом)
+for p in "$ROOT" "$ROOT/server" "$(dirname "$ENV_FILE")" "$ENV_FILE" "$BACKUP_DIR"; do
   writable "$p" || refuse "нет записи в $p — запускайте под пользователем служб, владельцем установки"
 done
 
@@ -555,8 +556,11 @@ do_timer() {  # $1 задача, $2 раздел, $3 что
     if [ -z "$sample" ] || [ ! -r "$sample" ]; then
       left 7.4 "$what: нет образца $TIMER_SAMPLE (systemd пользователя) — поставьте по разделу"; return
     fi
-    mkdir -p "$UNITS_DIR"
-    tsvc="$(mktemp "$UNITS_DIR/.$unit.service.XXXXXX")"
+    # нет записи в каталог юнитов — «руками», а не обрыв set -e посреди шагов без отчёта
+    if ! mkdir -p "$UNITS_DIR" 2>/dev/null || [ ! -w "$UNITS_DIR" ] \
+        || ! tsvc="$(mktemp "$UNITS_DIR/.$unit.service.XXXXXX" 2>/dev/null)"; then
+      left "$sect" "$what: нет записи в $UNITS_DIR — поставьте по разделу"; return
+    fi
     while IFS= read -r line || [ -n "$line" ]; do
       case "$line" in
         Description=*) line="Description=${TIMER_SERVICE_DESC[$job]}" ;;
@@ -568,14 +572,16 @@ do_timer() {  # $1 задача, $2 раздел, $3 что
       rm -f "$tsvc"
       left 7.4 "$what: в образце $sample нет ExecStart с hr.cli run collect_hh_daily"; return
     fi
-    ttim="$(mktemp "$UNITS_DIR/.$unit.timer.XXXXXX")"
     IFS='|' read -r -a spec <<<"${TIMER_SPEC[$job]}"
-    { printf '[Unit]\nDescription=%s\n\n[Timer]\n' "${TIMER_DESC[$job]}"
-      printf '%s\n' "${spec[@]}"
-      printf '\n[Install]\nWantedBy=timers.target\n'; } >"$ttim"
-    chmod 644 "$tsvc" "$ttim"
-    mv -f "$tsvc" "$UNITS_DIR/$unit.service"
-    mv -f "$ttim" "$UNITS_DIR/$unit.timer"
+    if ! ttim="$(mktemp "$UNITS_DIR/.$unit.timer.XXXXXX" 2>/dev/null)" \
+        || ! { printf '[Unit]\nDescription=%s\n\n[Timer]\n' "${TIMER_DESC[$job]}"
+               printf '%s\n' "${spec[@]}"
+               printf '\n[Install]\nWantedBy=timers.target\n'; } >"$ttim" \
+        || ! chmod 644 "$tsvc" "$ttim" || ! mv -f "$tsvc" "$UNITS_DIR/$unit.service" \
+        || ! mv -f "$ttim" "$UNITS_DIR/$unit.timer"; then
+      rm -f "$tsvc" "${ttim:-}"
+      left "$sect" "$what: юниты в $UNITS_DIR не записаны — поставьте по разделу"; return
+    fi
     systemctl --user daemon-reload 8>&- || true
   fi
   if systemctl --user enable --now "$unit.timer" 8>&- >/dev/null 2>&1; then
