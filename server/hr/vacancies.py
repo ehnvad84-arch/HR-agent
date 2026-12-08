@@ -177,11 +177,12 @@ def close(conn: psycopg.Connection, vacancy_id: int, comment: str, user_id: int,
         if is_last(conn, vacancy_id):
             raise Invalid("ответьте, продолжать ли поиск людей по должности")
         keep_sourcing = True
+    day = now.astimezone(MSK).date()                # день закрытия — по Москве, как у паузы и «Открыть заново»
     run(conn, """UPDATE vacancy SET state = 'closed', close_comment = %s, closed_by = %s, closed_at = %s,
                                     closed_ts = %s, keep_sourcing = %s
-                 WHERE id = %s""", (comment.strip(), user_id, now.date(), now, keep_sourcing, vacancy_id))
+                 WHERE id = %s""", (comment.strip(), user_id, day, now, keep_sourcing, vacancy_id))
     run(conn, """UPDATE ops.vacancy_pause SET to_date = GREATEST(from_date, %s)
-                 WHERE vacancy_id = %s AND to_date IS NULL""", (now.date(), vacancy_id))   # S14: пауза — до закрытия
+                 WHERE vacancy_id = %s AND to_date IS NULL""", (day, vacancy_id))   # S14: пауза — до закрытия
     if v["code"] in profiles.paused_codes(conn):
         _sourcing_change(conn, v["code"], False, vacancy_id, v["title"], user_id, now)
     return "closed"

@@ -177,6 +177,20 @@ def test_s14_pause_and_resume_moscow_day(conn, vac):
                                                    "to_date": date(2026, 11, 26), "by": None}
 
 
+def test_s14_close_moscow_day(conn, vac):
+    """Закрытие в 01:30 по Москве — день закрытия и конец паузы по Москве, как у паузы и «Открыть заново»;
+    иначе closed_at — вчерашний день по UTC, closed_gap и срок ведения сдвигаются на день."""
+    vid, rec = vac["id"], vac["rec"]
+    vacancies.pause(conn, vid, rec, datetime(2026, 12, 7, 9, 0, tzinfo=UTC))
+    vacancies.close(conn, vid, LONG, rec, datetime(2026, 12, 8, 22, 30, tzinfo=UTC),   # 01:30 09.12 по Москве
+                    keep_sourcing=True)
+    assert db.val(conn, "SELECT closed_at FROM vacancy WHERE id = %s", (vid,)) == date(2026, 12, 9)
+    assert pauses(conn, vid)[0]["to_date"] == date(2026, 12, 9)
+    vacancies.reopen(conn, vid, rec, datetime(2026, 12, 9, 7, 0, tzinfo=UTC))           # 10:00 09.12 по Москве
+    assert [(p["kind"], p["from_date"], p["to_date"]) for p in pauses(conn, vid)][1] == (
+        "closed_gap", date(2026, 12, 9), date(2026, 12, 9))
+
+
 def test_s14_pause_only_open_vacancy(conn, vac):
     vid, rec = vac["id"], vac["rec"]
     with pytest.raises(vacancies.NotFound):
