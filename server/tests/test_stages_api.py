@@ -71,7 +71,7 @@ def test_s1_library_read_and_head_adds_stage(conn, api):
 def test_s7_other_min_in_library_from_settings(conn, api):
     """Порог комментария «Другое» окна берут из справочника: настройку поменяли — окно и сервер не расходятся."""
     r, _, _ = api("recruiter")
-    assert r.get("/api/stages").json()["other_min"] == 100
+    assert r.get("/api/stages").json()["other_min"] == 1    # hh-integration S8: 014 снизила 100 → 1
     db.run(conn, "UPDATE settings SET value = '150' WHERE key = 'stage_fail_other_min'")
     assert r.get("/api/stages").json()["other_min"] == 150
 
@@ -285,7 +285,7 @@ def test_s7_failed_and_refused_need_reason(conn, api, prof, boss, clock):
     cid = taken(conn, clock, vid, uid)
     for body in ({"outcome": "failed"}, {"outcome": "failed", "reason": "no_show"},
                  {"outcome": "refused", "reason": "offer_declined"},
-                 {"outcome": "refused", "reason": "other", "comment": "коротко"}, {"outcome": "maybe"}):
+                 {"outcome": "refused", "reason": "other", "comment": " "}, {"outcome": "maybe"}):
         bad = mark(r, h, vid, cid, slot=1, **body)
         assert bad.status_code == 422 and bad.json()["error"] == "validation", body
     assert open_slot(conn, cid, vid) == 1

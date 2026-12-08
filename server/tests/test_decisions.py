@@ -103,12 +103,13 @@ def test_s12_reject_without_profile_drops(conn, api, strong):
 def test_s13_short_comment_422_and_db_check(conn, api, strong):
     pid, prof = strong
     c, h, uid = api()
-    r = c.post("/api/decision", json={"person_id": pid, "kind": "reject", "comment": "не подходит"}, headers=h)
-    assert r.status_code == 422 and "200" in r.json()["message"]
+    # hh-integration S8: комментарий обязателен, но любой длины (decision_comment_min = 1, миграции 014 и 015)
+    r = c.post("/api/decision", json={"person_id": pid, "kind": "reject", "comment": "   "}, headers=h)
+    assert r.status_code == 422 and r.json()["error"] == "comment_too_short"
     with pytest.raises(psycopg.errors.CheckViolation):
         with conn.transaction():
             db.run(conn, """INSERT INTO decision_log (person_id, kind, comment, author_id)
-                            VALUES (%s, 'reject', 'коротко', %s)""", (pid, uid))
+                            VALUES (%s, 'reject', ' ', %s)""", (pid, uid))
 
 
 def test_s14_watch(conn, api, strong):

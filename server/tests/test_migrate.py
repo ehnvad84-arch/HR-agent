@@ -206,9 +206,12 @@ def test_s1_stage_approve_permission_logged(conn):
 
 
 def test_s7_other_comment_min_setting(conn):
-    assert db.setting(conn, "stage_fail_other_min") == 100
-    assert db.val(conn, """SELECT count(*) FROM agent_change
-                           WHERE note LIKE 'выпуск 012%%' AND after->>'setting' = 'stage_fail_other_min'""") == 1
+    """012 завёл порог 100, 014 (hh-integration S8) снизил его до 1 — обе записи в журнале изменений."""
+    assert db.setting(conn, "stage_fail_other_min") == 1
+    for mig in ("012", "014"):
+        assert db.val(conn, """SELECT count(*) FROM agent_change
+                               WHERE note LIKE %s AND after->>'setting' = 'stage_fail_other_min'""",
+                      (f"выпуск {mig}%",)) == 1, mig
 
 
 def test_stage_set_one_proposed_per_vacancy(conn):
@@ -390,3 +393,114 @@ def test_s15_cli_funnel_carry(conn, conn_factory, monkeypatch, capsys):
     assert [m["report_row"] for m in _marks(conn, cid)] == ["meeting"]
     assert cli.main(["funnel-carry"]) == 0
     assert "наборов этапов: 0" in capsys.readouterr().out
+
+
+# --- hh-integration T1: 014_hh_integration.sql, 015_comment_any_length.sql ---
+
+def _explain(conn, sql, params=()):
+    with conn.transaction():
+        db.run(conn, "SET LOCAL enable_seqscan = off")
+        return "\n".join(r["QUERY PLAN"] for r in db.rows(conn, "EXPLAIN " + sql, params))
+
+
+def test_hh_integration_tables(conn):
+    """S1, S2: связь вакансии с hh, отклики hh, общий шлюз частоты запросов; пометка origin у пары."""
+    def cols(table):
+        return {r["column_name"] for r in db.rows(conn, """SELECT column_name FROM information_schema.columns
+                                                            WHERE table_schema = 'ops' AND table_name = %s""",
+                                                   (table,))}
+    assert {"id", "vacancy_id", "hh_vacancy_id", "hh_name", "hh_area", "linked_by", "linked_at", "unlinked_at",
+            "seen_count", "polled_at", "poll_error", "cursor_at"} <= cols("hh_vacancy_link")
+    assert {"negotiation_id", "link_id", "resume_id", "owner_id", "candidate_id", "kind", "employer_state",
+            "hh_created_at", "received_at", "full_at", "repeated"} <= cols("hh_response")
+    assert {"source", "last_at"} <= cols("rate_gate")
+    assert db.val(conn, "SELECT count(*) FROM ops.rate_gate WHERE source = 'hh'") == 1
+    assert "origin" in cols("candidate_vacancy")
+
+
+def test_s1_one_active_link_per_hh_vacancy(conn):
+    """S1: одна вакансия hh — не больше одной вакансии портала; после отвязки её можно связать снова."""
+    import psycopg
+    import pytest
+    a, b = _vacancy(conn), _vacancy(conn)
+    ins = "INSERT INTO ops.hh_vacancy_link (vacancy_id, hh_vacancy_id) VALUES (%s, %s) RETURNING id"
+    first = db.val(conn, ins, (a, "100500"))
+    with pytest.raises(psycopg.errors.ExclusionViolation), conn.transaction():
+        db.val(conn, ins, (b, "100500"))
+    db.run(conn, "UPDATE ops.hh_vacancy_link SET unlinked_at = now() WHERE id = %s", (first,))
+    db.val(conn, ins, (b, "100500"))
+    db.val(conn, ins, (a, "100501"))
+
+
+def test_s2_candidate_vacancy_origin(conn):
+    """S2, S6: пара кандидат×вакансия помнит, откуда пришла: NULL, отклик hh или закладка."""
+    import psycopg
+    import pytest
+    vid, cid = _vac_cand(conn)
+    ins = "INSERT INTO ops.candidate_vacancy (candidate_id, vacancy_id, origin) VALUES (%s, %s, %s)"
+    with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+        db.run(conn, ins, (cid, vid, "telegram"))
+    db.run(conn, ins, (cid, vid, "hh_response"))
+    vid2 = _vacancy(conn)
+    db.run(conn, "INSERT INTO ops.candidate_vacancy (candidate_id, vacancy_id) VALUES (%s, %s)", (cid, vid2))
+    assert db.val(conn, "SELECT origin FROM ops.candidate_vacancy WHERE vacancy_id = %s", (vid2,)) is None
+
+
+def test_hh_integration_settings(conn):
+    """Умолчания v1.4.0 — через ops.change_default, каждое с записью в журнале изменений."""
+    expected = {"hh_responses_every_min": 30, "hh_responses_hours": ["08:00", "20:00"],
+                "hh_responses_days": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+                "hh_response_resume_per_day": 300, "hh_responses_max_pages": 100, "core_title_min": 0.5,
+                "fio_search_min_len": 2, "decision_comment_min": 1, "stage_fail_other_min": 1}
+    assert {k: db.setting(conn, k) for k in expected} == expected
+    logged = {r["after"]["setting"] for r in db.rows(conn, """SELECT after FROM agent_change
+                                                               WHERE note LIKE 'выпуск 014%%'""")}
+    assert set(expected) <= logged
+
+
+def test_ruware_agent_service_user_cannot_log_in(conn):
+    """S2: отметки откликов ставит служебный ruware-agent — не имя роли (conftest), неактивен, без пароля."""
+    from hr import auth
+    u = db.one(conn, "SELECT id, role::text AS role, is_active FROM app_user WHERE login = 'ruware-agent'")
+    assert u and u["role"] == "agent" and u["is_active"] is False
+    roles = {r["r"] for r in db.rows(conn, "SELECT unnest(enum_range(NULL::user_role))::text AS r")}
+    assert "ruware-agent" not in roles
+    assert db.val(conn, "SELECT count(*) FROM ops.user_password WHERE user_id = %s", (u["id"],)) == 0
+    assert auth.check_password(conn, "ruware-agent", "любой пароль") is None
+
+
+def test_s8_one_char_comment_passes_check(conn):
+    """S8: СУБД принимает комментарий из одного знака к закрытию вакансии и решению; пустой — нет."""
+    import psycopg
+    import pytest
+    vid, _ = _vac_cand(conn)
+    close = "UPDATE vacancy SET state = 'closed', close_comment = %s, closed_at = current_date WHERE id = %s"
+    for empty in ("", "   ", None):
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            db.run(conn, close, (empty, vid))
+    db.run(conn, close, ("х", vid))
+    pid = db.val(conn, "INSERT INTO person (label) VALUES ('Инженер №1') RETURNING id")
+    uid = db.val(conn, "SELECT id FROM app_user WHERE login = 'ruware-agent'")
+    dec = "INSERT INTO decision_log (person_id, kind, comment, author_id) VALUES (%s, 'reject', %s, %s)"
+    with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+        db.run(conn, dec, (pid, "  ", uid))
+    db.run(conn, dec, (pid, "х", uid))
+
+
+def test_s2_s11_indexes_used(conn):
+    """S2: сшивка по owner.id hh и S11: поиск по ФИО (ё = е) идут по индексам, не перебором."""
+    plan = _explain(conn, "SELECT id FROM observation WHERE (raw->'owner'->>'id') = %s", ("abc",))
+    assert "observation_owner_idx" in plan, plan
+    plan = _explain(conn, """SELECT id FROM observation
+                             WHERE raw ? 'last_name' AND ops.hh_raw_fio(raw) ILIKE %s""", ("%иванов%",))
+    assert "observation_fio_trgm" in plan, plan
+    plan = _explain(conn, """SELECT id FROM candidate
+                             WHERE anonymized_at IS NULL AND ops.fio_norm(fio) ILIKE %s""", ("%иванов%",))
+    assert "candidate_fio_norm_trgm" in plan, plan
+
+
+def test_s11_fio_norm_e_yo(conn):
+    """S11: ё = е в ключе поиска; ФИО из сырого ответа hh — фамилия, имя, отчество."""
+    assert db.val(conn, "SELECT ops.fio_norm('Пётр Ёлкин')") == "Петр Елкин"
+    raw = '{"last_name": "Ёжиков", "first_name": "Пётр", "middle_name": null}'
+    assert db.val(conn, "SELECT btrim(ops.hh_raw_fio(%s::jsonb))", (raw,)) == "Ежиков Петр"

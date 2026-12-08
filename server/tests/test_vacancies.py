@@ -58,11 +58,12 @@ def test_recruiter_can_hiring_manager_cannot(conn, api, prof):
 def test_s23_close_requires_200_chars_and_keeps_sourcing(conn, api, prof):
     c, h, uid = api()
     vid = create(c, h, prof).json()["id"]
-    r = c.post(f"/api/vacancy/{vid}/close", json={"comment": "закрыли"}, headers=h)
-    assert r.status_code == 422 and "200" in r.json()["message"]
+    # hh-integration S8: комментарий обязателен, но любой длины (decision_comment_min = 1, миграции 014 и 015)
+    r = c.post(f"/api/vacancy/{vid}/close", json={"comment": "  "}, headers=h)
+    assert r.status_code == 422 and "1" in r.json()["message"]
     with pytest.raises(psycopg.errors.CheckViolation):
         with conn.transaction():
-            db.run(conn, "UPDATE vacancy SET state = 'closed', close_comment = 'коротко' WHERE id = %s", (vid,))
+            db.run(conn, "UPDATE vacancy SET state = 'closed', close_comment = ' ' WHERE id = %s", (vid,))
     r = c.post(f"/api/vacancy/{vid}/close", json={"comment": LONG}, headers=h)
     assert r.json()["state"] == "closed"
     v = db.one(conn, "SELECT state, keep_sourcing, closed_by, closed_at FROM vacancy WHERE id = %s", (vid,))

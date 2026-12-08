@@ -404,9 +404,9 @@ class Run:
         self.check("S16 руководитель ОП отменяет", r.status_code == 200 and self.row_of("J", "v1") == "selected")
 
     def other_short(self) -> None:
-        """S7: «другое» с коротким комментарием — нельзя; затем отказ с причиной."""
-        r = self.mark("demo_rec1", "H", "v1", "refused", "other", "не подошло")
-        self.check("S7 «другое» короче 100 — 422", r.status_code == 422)
+        """S7: «другое» без комментария — нельзя (с v1.4.0 любой длины, hh-integration S8); затем отказ с причиной."""
+        r = self.mark("demo_rec1", "H", "v1", "refused", "other", " ")
+        self.check("S7 «другое» без комментария — 422", r.status_code == 422)
         ok(self.mark("demo_rec1", "H", "v1", "refused", "no_contact"), "H: не вышел на связь")
 
     def take_on_pause(self) -> None:

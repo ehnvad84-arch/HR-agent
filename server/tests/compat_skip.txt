@@ -9,3 +9,12 @@ tests/test_release.py::test_s10_changelog_matches_version  сверяет миг
 tests/test_release.py::test_s10_release_without_changelog_section_refused  запускает release.sh из временного worktree проверки, где нет .venv — от базы не зависит
 # v1.2.0 на миграциях v1.3.0 (012_funnel_stages.sql) — новых строк нет: test_workplace_permissions_logged (012 пишет
 # четвёртую запись о правах, stage.approve) и оба test_s10 исключены строками выше; 687 тестов зелёные (2026-11-23).
+# v1.3.0 на миграциях v1.4.0 (014_hh_integration.sql, 015_comment_any_length.sql) — S8: комментарий любой длины:
+tests/test_decisions.py::test_s13_short_comment_422_and_db_check  014 снижает decision_comment_min 200 → 1, 015 — CHECK до 1 знака: тест знает порог 200
+tests/test_vacancies.py::test_s23_close_requires_200_chars_and_keeps_sourcing  014 снижает decision_comment_min 200 → 1, 015 — CHECK закрытия до 1 знака: тест знает порог 200
+tests/test_migrate.py::test_s7_other_comment_min_setting  014 снижает stage_fail_other_min 100 → 1: тест знает значение настройки
+tests/test_stages_api.py::test_s7_other_min_in_library_from_settings  014 снижает stage_fail_other_min 100 → 1: тест знает значение настройки
+# Сверх 4 строк спеки (найдено прогоном compat_check.sh v1.3.0, 2026-12-08) — тоже знают порог «Другое» 100:
+tests/test_stages.py::test_s7_other_needs_comment_from_setting  014 снижает stage_fail_other_min 100 → 1: тест ждёт отказа на 99 знаках
+tests/test_stages_api.py::test_s7_failed_and_refused_need_reason  014 снижает stage_fail_other_min 100 → 1: тест ждёт 422 на «коротко»
+tests/test_demo_funnel.py::test_s1_s16_demo_funnel_matches_reference  014 снижает stage_fail_other_min 100 → 1: сквозной прогон v1.3.0 ждёт 422 на «другое» в 11 знаков
