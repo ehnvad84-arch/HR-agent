@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  CANNOT, CAN, GUIDE_ROLES, ROLE_PERMS, RULES, SECTIONS, guideKey, guideOpen, markGuideSeen, myRights, rightsTable, versionLine,
+  BOOKMARK_HASH, CANNOT, CAN, GUIDE_ROLES, ROLE_PERMS, RULES, SECTIONS, guideKey, guideOpen, markGuideSeen, myRights, rightsTable, versionLine,
 } from "../../web/js/guide.js";
 import { ROLE_TITLES } from "../../web/js/nav-model.js";
 
@@ -74,7 +74,7 @@ test("матрица прав: только отдел персонала вид
 
 test("правила — с цифрами из спеки", () => {
   const text = RULES.join(" ");
-  for (const part of ["200 знаков", "50 знаков", "72 часа", "500 просмотров", "18:00", "с понедельника на вторник", "платный контакт", "новая версия", "руководитель отдела персонала"]) {
+  for (const part of ["любой длины", "50 знаков", "72 часа", "500 просмотров", "18:00", "с понедельника на вторник", "платный контакт", "новая версия", "руководитель отдела персонала"]) {
     assert.ok(text.includes(part) || ALL_TEXT.includes(part), part);
   }
   assert.ok(RULES.length >= 9);
@@ -176,10 +176,58 @@ test("funnel-report: права воронки — утверждает набо
 test("funnel-report: правила воронки — этапы и 8 строк, утверждение набора, причины, отмена в тот же день, пауза, видимость отчётов", () => {
   const text = RULES.join(" ");
   for (const part of ["8 строк", "Отобранные резюме", "Пришедшие в 1 день", "утверждает руководитель отдела персонала", "отозвать",
-    "нет в наборе", "назад и через этап нельзя", "100 знаков", "Отказ от оффера", "в тот же день по Москве", "Причина отмены обязательна",
+    "нет в наборе", "назад и через этап нельзя", "«другое» — с комментарием", "Отказ от оффера", "в тот же день по Москве", "Причина отмены обязательна",
     "дни паузы", "новых людей брать нельзя", "только свой отчёт", "сравнение рекрутеров", "без модели", "v1.3.0"]) {
     assert.ok(text.includes(part), part);
   }
   assert.ok(CAN.some((t) => /воронку вакансии, рекрутера и отдела/.test(t)));
   assert.ok(CANNOT.some((t) => /этапы и итоги воронки/.test(t)));
+});
+
+test("hh-integration S8: комментарий обязателен, но без минимума — ни «200 знаков», ни «100 знаков» в справке", () => {
+  const text = JSON.stringify({ SECTIONS, RULES, CAN, CANNOT, rows: rightsTable().rows });
+  for (const stale of ["200 знаков", "100 знаков", "от 200", "от 100"]) assert.equal(text.includes(stale), false, stale);
+  const rule = RULES.find((r) => r.startsWith("«Временно отложить»"));
+  for (const part of ["закрытие вакансии", "«Другое»", "любой длины"]) assert.ok(rule.includes(part), part);
+});
+
+test("hh-integration S1–S4: правило об откликах hh — связь, «Отобранные резюме», часы опроса, на hh ничего не отправляется, причина в «Схеме»", () => {
+  const rule = RULES.find((r) => r.startsWith("Отклики hh"));
+  assert.ok(rule, "правило об откликах hh");
+  for (const part of ["«hh: …»", "«Отобранные резюме»", "«отклик hh»", "08:00 до 20:00", "по Москве", "30 минут", "до связи, не берутся",
+    "в «Сегодня» не попадает", "«Открыть контакт»", "ничего не отправляет", "«Схеме»"]) assert.ok(rule.includes(part), part);
+  assert.ok(RULES.join(" ").includes("Итог для выбранных"));
+  assert.ok(RULES.join(" ").includes("до 200 людям"));
+  assert.ok(RULES.join(" ").includes("не чаще раза в секунду"));
+  assert.ok(CAN.some((t) => /отклики и приглашения с hh/.test(t)));
+  assert.ok(CANNOT.some((t) => /Не отвечает на отклики hh/.test(t)));
+});
+
+test("hh-integration S5–S7: закладка «В портал» — где поставить, только номер резюме, просмотр только по «Добавить»; ссылка на страницу закладки", () => {
+  const rule = RULES.find((r) => r.startsWith("Закладка «В портал»"));
+  assert.ok(rule, "правило о закладке");
+  for (const part of ["«Закладка для hh»", "«добавлен с hh»", "только номер резюме", "страницу hh не читает", "ничего не тратит", "1 просмотр hh",
+    "«Добавить»", "«уже в воронке»"]) assert.ok(rule.includes(part), part);
+  assert.equal(BOOKMARK_HASH, "#/hh-bookmark");
+  const row = rightsTable().rows.find((r) => r.title.includes("закладкой «В портал»"));
+  assert.equal(row.perm, "person.take");
+  assert.deepEqual(row.cells.map((c) => c.yes), [true, true, false, false]);
+  assert.ok(myRights(can("person.take")).some((t) => /В портал/.test(t)));
+});
+
+test("hh-integration S9–S11: закрытие с вопросом о поиске, «не засчитано», досье по месту открытия, поиск по фамилии — только отдел персонала", () => {
+  const text = RULES.join(" ");
+  for (const part of ["«Продолжать поиск людей по должности?»", "«поиск остановлен»", "«Открыть заново» включают поиск", "«Не засчитано»",
+    "ни одного её ключевого слова", "откуда его открыли", "«Ещё подходит: N»", "Поиск по фамилии", "от 2 букв", "ё = е", "ФИО известно порталу",
+    "без текста запроса"]) assert.ok(text.includes(part), part);
+  const link = rightsTable().rows.find((r) => r.title.startsWith("Связать вакансию с hh"));
+  assert.equal(link.perm, "vacancy.edit");
+  assert.deepEqual(link.cells.map((c) => c.yes), [true, true, false, false]);
+  const byName = rightsTable().rows.find((r) => r.title.startsWith("Поиск по фамилии"));
+  assert.equal(byName.perm, "base.all");
+  assert.deepEqual(byName.cells.map((c) => c.yes), [true, true, false, false]);
+  assert.match(byName.cells[2].text, /только у отдела персонала/);
+  assert.equal(myRights(can("base.read", "profile.edit", "handoff.create")).some((t) => /фамили/.test(t)), false);
+  const mark = rightsTable().rows.find((r) => r.title.startsWith("Итог этапа"));
+  assert.match(mark.title, /сразу нескольким/);
 });
