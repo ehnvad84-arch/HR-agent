@@ -324,10 +324,90 @@ ORDER BY {order} {dir} NULLS LAST, person_id
 LIMIT %(limit)s OFFSET %(offset)s"""
 
 
+class BadQuery(ValueError):
+    """Запрос поиска по фамилии не годится: текст — для экрана."""
+
+
+QUERY_MAX = 300   # знаков в запросе поиска по фамилии, как у поиска по смыслу
+
+# hh-integration S11: ФИО — только уже хранимое: кандидат (без обезличенных) и имя в ответе площадки.
+# Предфильтр — самое длинное слово через те же функции, что индексы 014 (иначе индекс не подойдёт), все слова —
+# ILIKE в одной строке ФИО, порядок слов любой.
+BY_NAME_SQL = """
+WITH hit AS (
+    SELECT c.person_id FROM candidate c
+    WHERE c.anonymized_at IS NULL
+      AND ops.fio_norm(c.fio) ILIKE %(key)s AND ops.fio_norm(c.fio) ILIKE ALL(%(words)s)
+    UNION
+    SELECT o.person_id FROM observation o
+    WHERE o.raw ? 'last_name'
+      AND ops.hh_raw_fio(o.raw) ILIKE %(key)s AND ops.hh_raw_fio(o.raw) ILIKE ALL(%(words)s)
+)
+SELECT p.id AS person_id, p.candidate_id,
+       CASE WHEN p.candidate_id IS NOT NULL THEN 'candidate' ELSE p.watch::text END AS where_,
+       coalesce(c.fio, (SELECT nullif(btrim(concat_ws(' ', o.raw->>'last_name', o.raw->>'first_name')), '')
+                        FROM observation o WHERE o.person_id = p.id ORDER BY o.last_seen DESC LIMIT 1)) AS name,
+       (SELECT o.title FROM observation o WHERE o.person_id = p.id ORDER BY o.last_seen DESC LIMIT 1) AS title,
+       count(*) OVER () AS total
+FROM hit JOIN person p ON p.id = hit.person_id LEFT JOIN candidate c ON c.id = p.candidate_id
+WHERE c.anonymized_at IS NULL           -- обезличенного не находим и по имени в резюме
+ORDER BY p.candidate_id IS NULL, name, p.id
+LIMIT %(limit)s"""
+
+_STAGES = """
+SELECT DISTINCT ON (cs.candidate_id, cs.vacancy_id) cs.candidate_id, cs.vacancy_id, v.title,
+       coalesce(i.label, s.title) AS stage, cs.outcome::text AS outcome, cv.origin
+FROM ops.candidate_stage cs JOIN vacancy v ON v.id = cs.vacancy_id JOIN ops.stage s ON s.id = cs.stage_id
+LEFT JOIN ops.candidate_vacancy cv ON cv.candidate_id = cs.candidate_id AND cv.vacancy_id = cs.vacancy_id
+LEFT JOIN LATERAL (SELECT si.label FROM ops.stage_set_item si JOIN ops.stage_set ss ON ss.id = si.set_id
+                   WHERE ss.vacancy_id = cs.vacancy_id AND ss.state = 'approved' AND si.slot = cs.slot
+                   ORDER BY ss.version DESC LIMIT 1) i ON true
+WHERE cs.candidate_id = ANY(%s) AND cs.cancelled_at IS NULL
+ORDER BY cs.candidate_id, cs.vacancy_id, cs.entered_at DESC, cs.id DESC"""
+
+
+def _like(word: str) -> str:
+    return "%" + word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def by_name_params(conn: psycopg.Connection, q: str | None) -> dict:
+    """Слова запроса с ё = е; короче fio_search_min_len или длиннее QUERY_MAX — BadQuery."""
+    q = q or ""
+    words = q.translate(str.maketrans("Ёё", "Ее")).split()
+    least = int(setting(conn, "fio_search_min_len", 2))
+    if len(" ".join(words)) < least:
+        raise BadQuery(f"Введите не меньше {least} букв фамилии")
+    if len(q) > QUERY_MAX:
+        raise BadQuery(f"Запрос длиннее {QUERY_MAX} знаков — сократите его")
+    return {"key": _like(max(words, key=len)), "words": [_like(w) for w in words],
+            "limit": int(setting(conn, "base_page_size", 50))}
+
+
+def by_name(conn: psycopg.Connection, q: str | None) -> dict:
+    """hh-integration S11: «База» по фамилии (и имени). Где сейчас — where и этапы кандидата по вакансиям
+    (origin hh_response — «отклик hh»). Без контактов, как карточка."""
+    found = rows(conn, BY_NAME_SQL, by_name_params(conn, q))
+    total = found[0]["total"] if found else 0
+    info = cards(conn, [r["person_id"] for r in found])
+    funnel: dict[int, list] = {}
+    cids = [r["candidate_id"] for r in found if r["candidate_id"]]
+    for s in rows(conn, _STAGES, (cids,)) if cids else []:
+        funnel.setdefault(s.pop("candidate_id"), []).append(s)
+    items = []
+    for r in found:
+        card = _card(info.get(r["person_id"]))
+        items.append({"person_id": r["person_id"], **card, "title": r["title"],
+                      "where": r["where_"], "stages": funnel.get(r["candidate_id"], [])})
+    return {"items": items, "total": total}
+
+
 def base(conn: psycopg.Connection, *, dept=None, city=None, role=None, score_min=None, where=None, source=None,
-         sort="score", direction="desc", page=0, role_code=None, codes=None, me=None) -> dict:
+         sort="score", direction="desc", page=0, role_code=None, codes=None, me=None, q=None, by=None) -> dict:
     """S19, S22: таблица людей. Сортировка — только по колонкам из SORTS (имя колонки в SQL не из запроса).
-    role_code — подходящие к вакансии: только оценки по этому профилю, без «не наш» по нему и без dropped."""
+    role_code — подходящие к вакансии: только оценки по этому профилю, без «не наш» по нему и без dropped.
+    by='name' — поиск по фамилии (hh-integration S11), остальные фильтры не участвуют."""
+    if by == "name":
+        return by_name(conn, q)
     if sort not in SORTS or direction not in ("asc", "desc"):
         raise ValueError("сортировка")
     size = int(setting(conn, "base_page_size", 50))
